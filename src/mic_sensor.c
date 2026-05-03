@@ -618,6 +618,58 @@ const char* SwarmDetection_GetStateString(void) {
     }
 }
 
+uint16_t SwarmDetection_CalculateMinutesToSwarm(float energyDropPercent, 
+                                                  float dropDurationMinutes,
+                                                  bool vibrationAbnormal) {
+    if (energyDropPercent <= 0.0f) {
+        return SWARM_BASE_MINUTES_TO_SWARM;
+    }
+    
+    float minutes = (float)SWARM_BASE_MINUTES_TO_SWARM;
+    
+    float dropFactor = energyDropPercent * 100.0f * SWARM_DROP_WEIGHT_PER_PERCENT;
+    minutes -= dropFactor;
+    
+    float durationFactor = dropDurationMinutes * SWARM_DURATION_WEIGHT_PER_MINUTE;
+    minutes -= durationFactor;
+    
+    if (vibrationAbnormal) {
+        minutes -= (float)SWARM_VIBRATION_PENALTY_MINUTES;
+    }
+    
+    if (g_swarmDetection.state == SWARM_STATE_PRE_SWARM) {
+        minutes *= 0.7f;
+    }
+    
+    if (g_swarmDetection.state == SWARM_STATE_SWARM_IMMINENT) {
+        minutes = (float)SWARM_MIN_MINUTES_TO_SWARM + 5.0f;
+    }
+    
+    if (minutes < (float)SWARM_MIN_MINUTES_TO_SWARM) {
+        minutes = (float)SWARM_MIN_MINUTES_TO_SWARM;
+    }
+    
+    DEBUG_PRINTF("Calculate minutes: drop=%.1f%%, duration=%.1fmin, vib=%s -> %.1f min\n",
+                 energyDropPercent * 100.0f,
+                 dropDurationMinutes,
+                 vibrationAbnormal ? "YES" : "NO",
+                 minutes);
+    
+    return (uint16_t)minutes;
+}
+
+uint16_t SwarmDetection_GetMinutesToSwarm(void) {
+    float energyDropPercent = g_swarmDetection.energyDropPercent;
+    float dropDurationMinutes = (float)SwarmDetection_GetDropDuration() / 60000.0f;
+    bool vibrationAbnormal = g_swarmDetection.vibrationAbnormal;
+    
+    return SwarmDetection_CalculateMinutesToSwarm(
+        energyDropPercent,
+        dropDurationMinutes,
+        vibrationAbnormal
+    );
+}
+
 // ==================== 能量历史管理 (队尾存储30个5秒片段) ====================
 
 void AudioEnergyHistory_Init(void) {

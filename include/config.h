@@ -53,6 +53,13 @@
 #define SWARM_ENERGY_DROP_THRESHOLD 0.20f  // 能量突降阈值 (20%)
 #define SWARM_DROP_DURATION_MIN  600000  // 持续时间阈值 (10分钟 = 600000ms)
 
+// 动态剩余时间计算参数
+#define SWARM_BASE_MINUTES_TO_SWARM  120  // 基础剩余时间 (分钟)
+#define SWARM_MIN_MINUTES_TO_SWARM   5    // 最小剩余时间 (分钟)
+#define SWARM_DROP_WEIGHT_PER_PERCENT  1.5f  // 每下降1%减少的时间系数
+#define SWARM_DURATION_WEIGHT_PER_MINUTE  0.8f  // 每持续1分钟减少的时间系数
+#define SWARM_VIBRATION_PENALTY_MINUTES  20  // 振动异常减少的时间
+
 // 音频能量历史缓冲区配置
 #define AUDIO_SEGMENT_DURATION_MS  5000    // 每个音频片段5秒
 #define AUDIO_HISTORY_SEGMENTS    30      // 队尾存储最后30个5秒片段
@@ -61,7 +68,9 @@
 // 重量校准参数
 #define WEIGHT_CURVATURE_WINDOW  10      // 曲率计算窗口大小
 #define WEIGHT_CURVATURE_THRESHOLD 0.001f // 曲率拐点检测阈值
+#define WEIGHT_SECOND_DIFF_THRESHOLD 0.05f // 二阶差分触发校准阈值 (kg)
 #define WEIGHT_CALIBRATION_INTERVAL 3600000  // 自动校准检查间隔 (1小时)
+#define WEIGHT_AUTO_TARE_TRIGGER_THRESHOLD 0.003f // 曲率触发自动去皮阈值
 
 // 太阳能/电源管理
 #define SOLAR_ADC_PIN           A0      // ADC0

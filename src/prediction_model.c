@@ -1186,24 +1186,25 @@ bool SwarmWarning_Update(const SensorData_t *sensorData, SwarmWarning_t *warning
         
         g_swarmWarning.audioEnergyDrop = ExtendedAudioHistory_GetDropPercent();
         g_swarmWarning.audioDropDuration = (float)SwarmDetection_GetDropDuration() / 60000.0f;
+        
+        g_swarmWarning.minutesToSwarm = SwarmDetection_GetMinutesToSwarm();
     }
     
     if (WeightHistory_GetCount() >= 3) {
         g_swarmWarning.weightTrend = Curvature_CalculateFirstDerivative(3);
     }
     
-    InflectionPoint_t inflection;
-    if (Curvature_FindInflectionPoint(&inflection)) {
-        if (Curvature_IsSignificantDrift(&inflection)) {
-            DriftDetection_Update(sensorData->weight);
-        }
-    }
+    DriftDetection_Update(sensorData->weight);
     
     g_swarmWarning.totalRiskScore = SwarmWarning_CalculateRiskScore(sensorData);
     
     float audioDropDurationSec = (float)SwarmDetection_GetDropDuration() / 1000.0f;
     bool audioDropSustained = (audioDropDurationSec >= 600.0f);
     bool vibrationAbnormal = g_swarmWarning.vibrationAbnormal;
+    
+    if (g_swarmWarning.audioEnergyDrop > 0.0f) {
+        g_swarmWarning.minutesToSwarm = SwarmDetection_GetMinutesToSwarm();
+    }
     
     DEBUG_PRINTF("Fusion check: audioDrop=%.1fs (needs 600s), vibrationAbnormal=%s, minsToSwarm=%d\n",
                  audioDropDurationSec,
@@ -1213,7 +1214,10 @@ bool SwarmWarning_Update(const SensorData_t *sensorData, SwarmWarning_t *warning
     if (audioDropSustained && vibrationAbnormal) {
         if (g_swarmWarning.minutesToSwarm <= 60) {
             g_swarmWarning.level = SWARM_WARN_IMMINENT;
-            g_swarmWarning.minutesToSwarm = 15;
+            
+            if (g_swarmWarning.minutesToSwarm < 10) {
+                g_swarmWarning.minutesToSwarm = 10;
+            }
             
             snprintf(g_swarmWarning.warningMessage, sizeof(g_swarmWarning.warningMessage),
                      "SWARM IMMINENT! Audio dropped %.0f%% for %.1f min, vibration abnormal. Only %d min remaining!",
@@ -1224,18 +1228,18 @@ bool SwarmWarning_Update(const SensorData_t *sensorData, SwarmWarning_t *warning
             DEBUG_PRINTLN("ALERT: Fusion warning triggered! Audio drop + vibration abnormal + time <= 1hr");
         } else {
             g_swarmWarning.level = SWARM_WARN_ATTENTION;
-            g_swarmWarning.minutesToSwarm = 60;
             
             snprintf(g_swarmWarning.warningMessage, sizeof(g_swarmWarning.warningMessage),
-                     "High swarm risk detected. Audio dropping, watch closely.");
+                     "High swarm risk detected. ~%d min remaining. Watch closely.",
+                     g_swarmWarning.minutesToSwarm);
         }
     } else if (audioDropSustained) {
         g_swarmWarning.level = SWARM_WARN_MONITORING;
-        g_swarmWarning.minutesToSwarm = 120;
         
         snprintf(g_swarmWarning.warningMessage, sizeof(g_swarmWarning.warningMessage),
-                 "Audio energy dropping for %.1f min. Monitor vibration levels.",
-                 g_swarmWarning.audioDropDuration);
+                 "Audio energy dropping for %.1f min. ~%d min remaining. Monitor vibration levels.",
+                 g_swarmWarning.audioDropDuration,
+                 g_swarmWarning.minutesToSwarm);
     } else if (vibrationAbnormal) {
         g_swarmWarning.level = SWARM_WARN_MONITORING;
         g_swarmWarning.minutesToSwarm = 99;
@@ -1253,10 +1257,15 @@ bool SwarmWarning_Update(const SensorData_t *sensorData, SwarmWarning_t *warning
     
     if (SwarmDetection_IsSwarmImminent()) {
         g_swarmWarning.level = SWARM_WARN_IMMINENT;
-        g_swarmWarning.minutesToSwarm = 15;
+        g_swarmWarning.minutesToSwarm = SwarmDetection_GetMinutesToSwarm();
+        
+        if (g_swarmWarning.minutesToSwarm > 15) {
+            g_swarmWarning.minutesToSwarm = 15;
+        }
         
         snprintf(g_swarmWarning.warningMessage, sizeof(g_swarmWarning.warningMessage),
-                 "SWARM IMMINENT! Internal detection triggered. Check hive NOW!");
+                 "SWARM IMMINENT! ~%d min remaining. Check hive NOW!",
+                 g_swarmWarning.minutesToSwarm);
     }
     
     if (warning != NULL) {

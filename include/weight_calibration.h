@@ -122,8 +122,16 @@ float Curvature_CalculateFirstDerivative(uint8_t windowSize);
 float Curvature_CalculateSecondDerivative(uint8_t windowSize);
 float Curvature_CalculateCurvature(uint8_t index);
 float Curvature_CalculateCurvatureFromSecondDifference(uint8_t index);
+float Curvature_GetLatestCurvature(void);
+bool Curvature_IsCurvatureAboveThreshold(float threshold);
 bool Curvature_FindInflectionPoint(InflectionPoint_t* inflection);
 bool Curvature_IsSignificantDrift(const InflectionPoint_t* inflection);
+
+// ==================== 二阶差分计算 ====================
+
+float Curvature_CalculateSecondDifference(uint8_t index);
+float Curvature_GetAverageSecondDifference(uint8_t windowSize);
+bool Curvature_SecondDifferenceAboveThreshold(float threshold);
 
 // ==================== 结晶蜜漂移检测 ====================
 

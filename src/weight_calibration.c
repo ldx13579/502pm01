@@ -192,6 +192,80 @@ float Curvature_CalculateCurvature(uint8_t index) {
     return Curvature_CalculateCurvatureFromSecondDifference(index);
 }
 
+float Curvature_GetLatestCurvature(void) {
+    if (g_weightHistoryCount < 3) return 0.0f;
+    
+    float latestCurvature = Curvature_CalculateCurvature(0);
+    
+    DEBUG_PRINTF("Latest curvature: %.6f\n", latestCurvature);
+    
+    return latestCurvature;
+}
+
+bool Curvature_IsCurvatureAboveThreshold(float threshold) {
+    float latestCurvature = Curvature_GetLatestCurvature();
+    
+    bool aboveThreshold = (fabs(latestCurvature) > threshold);
+    
+    DEBUG_PRINTF("Curvature check: |%.6f| > %.6f = %s\n",
+                 latestCurvature, threshold, aboveThreshold ? "YES" : "NO");
+    
+    return aboveThreshold;
+}
+
+float Curvature_CalculateSecondDifference(uint8_t index) {
+    if (index + 2 >= g_weightHistoryCount) return 0.0f;
+    
+    WeightSample_t w0, w1, w2;
+    if (!WeightHistory_GetSample(index + 2, &w0)) return 0.0f;
+    if (!WeightHistory_GetSample(index + 1, &w1)) return 0.0f;
+    if (!WeightHistory_GetSample(index, &w2)) return 0.0f;
+    
+    float secondDifference = w2.weight - 2.0f * w1.weight + w0.weight;
+    
+    DEBUG_PRINTF("Second difference at index %d: w0=%.3f, w1=%.3f, w2=%.3f, Δ²=%.6f\n",
+                 index, w0.weight, w1.weight, w2.weight, secondDifference);
+    
+    return secondDifference;
+}
+
+float Curvature_GetAverageSecondDifference(uint8_t windowSize) {
+    if (g_weightHistoryCount < windowSize + 2) return 0.0f;
+    
+    float sum = 0.0f;
+    uint8_t validCount = 0;
+    
+    for (uint8_t i = 0; i < windowSize && (i + 2) < g_weightHistoryCount; i++) {
+        float secondDiff = Curvature_CalculateSecondDifference(i);
+        sum += fabs(secondDiff);
+        validCount++;
+    }
+    
+    if (validCount == 0) return 0.0f;
+    
+    float average = sum / (float)validCount;
+    
+    DEBUG_PRINTF("Average second difference over %d samples: %.6f\n", validCount, average);
+    
+    return average;
+}
+
+bool Curvature_SecondDifferenceAboveThreshold(float threshold) {
+    float latestSecondDiff = Curvature_CalculateSecondDifference(0);
+    float avgSecondDiff = Curvature_GetAverageSecondDifference(3);
+    
+    bool latestAbove = (fabs(latestSecondDiff) > threshold);
+    bool avgAbove = (avgSecondDiff > threshold * 0.8f);
+    
+    bool result = latestAbove || avgAbove;
+    
+    DEBUG_PRINTF("Second diff check: latest=%.6f (%.6f), avg=%.6f (%.6f), result=%s\n",
+                 latestSecondDiff, threshold, avgSecondDiff, threshold * 0.8f,
+                 result ? "ABOVE" : "BELOW");
+    
+    return result;
+}
+
 bool Curvature_CalculateAll(void) {
     if (g_weightHistoryCount < 3) return false;
     
@@ -321,15 +395,23 @@ DriftDetectState_t DriftDetection_Update(float currentWeight) {
     
     g_driftDetection.totalDrift = currentWeight - g_driftDetection.initialWeight;
     
-    InflectionPoint_t inflection;
-    if (Curvature_FindInflectionPoint(&inflection)) {
-        if (Curvature_IsSignificantDrift(&inflection)) {
+    if (g_weightHistoryCount >= 3) {
+        bool curvatureAboveThreshold = Curvature_IsCurvatureAboveThreshold(
+            WEIGHT_AUTO_TARE_TRIGGER_THRESHOLD);
+        bool secondDiffAboveThreshold = Curvature_SecondDifferenceAboveThreshold(
+            WEIGHT_SECOND_DIFF_THRESHOLD);
+        
+        DEBUG_PRINTF("Curvature check: curvatureAbove=%s, secondDiffAbove=%s\n",
+                     curvatureAboveThreshold ? "YES" : "NO",
+                     secondDiffAboveThreshold ? "YES" : "NO");
+        
+        if (curvatureAboveThreshold || secondDiffAboveThreshold) {
             g_driftDetection.consecutiveInflexions++;
             
             if (g_driftDetection.consecutiveInflexions >= 2) {
                 if (g_driftDetection.state != DRIFT_STATE_DETECTED) {
                     g_driftDetection.state = DRIFT_STATE_DETECTED;
-                    g_driftDetection.driftStartTime = inflection.timestamp;
+                    g_driftDetection.driftStartTime = millis();
                     DEBUG_PRINTLN("Significant drift detected! Possible honey crystallization");
                 }
             }
@@ -338,6 +420,39 @@ DriftDetectState_t DriftDetection_Update(float currentWeight) {
                 g_driftDetection.state = DRIFT_STATE_CALIBRATION_NEEDED;
                 g_driftDetection.calibrationPending = true;
                 DEBUG_PRINTLN("Auto-calibration needed due to honey crystallization drift");
+            }
+            
+            if (curvatureAboveThreshold && g_driftDetection.consecutiveInflexions >= 2) {
+                DEBUG_PRINTLN("ALERT: Curvature above threshold - triggering immediate auto-tare check");
+                
+                if (g_autoCalibration.autoCalibEnabled && 
+                    g_autoCalibration.state == CALIB_STATE_IDLE) {
+                    g_driftDetection.state = DRIFT_STATE_CALIBRATION_NEEDED;
+                    g_driftDetection.calibrationPending = true;
+                    DEBUG_PRINTLN("Immediate auto-tare requested due to curvature threshold breach");
+                }
+            }
+        }
+    }
+    
+    InflectionPoint_t inflection;
+    if (Curvature_FindInflectionPoint(&inflection)) {
+        if (Curvature_IsSignificantDrift(&inflection)) {
+            if (g_driftDetection.consecutiveInflexions < 3) {
+                g_driftDetection.consecutiveInflexions++;
+            }
+            
+            if (g_driftDetection.consecutiveInflexions >= 2) {
+                if (g_driftDetection.state != DRIFT_STATE_DETECTED) {
+                    g_driftDetection.state = DRIFT_STATE_DETECTED;
+                    g_driftDetection.driftStartTime = inflection.timestamp;
+                    DEBUG_PRINTLN("Significant drift detected via inflection point!");
+                }
+            }
+            
+            if (g_driftDetection.consecutiveInflexions >= 3) {
+                g_driftDetection.state = DRIFT_STATE_CALIBRATION_NEEDED;
+                g_driftDetection.calibrationPending = true;
             }
         }
     } else {
@@ -379,8 +494,55 @@ float DriftDetection_GetDriftRate(void) {
 }
 
 bool DriftDetection_NeedsCalibration(void) {
-    return (g_driftDetection.state == DRIFT_STATE_CALIBRATION_NEEDED) ||
-           g_driftDetection.calibrationPending;
+    if (g_driftDetection.state == DRIFT_STATE_CALIBRATION_NEEDED ||
+        g_driftDetection.calibrationPending) {
+        return true;
+    }
+    
+    if (g_weightHistoryCount >= 3) {
+        bool secondDiffAbove = Curvature_SecondDifferenceAboveThreshold(
+            WEIGHT_SECOND_DIFF_THRESHOLD);
+        
+        bool curvatureAbove = Curvature_IsCurvatureAboveThreshold(
+            WEIGHT_AUTO_TARE_TRIGGER_THRESHOLD);
+        
+        bool significantDrift = false;
+        InflectionPoint_t inflection;
+        if (Curvature_FindInflectionPoint(&inflection)) {
+            if (Curvature_IsSignificantDrift(&inflection)) {
+                significantDrift = true;
+            }
+        }
+        
+        if (g_driftDetection.consecutiveInflexions >= 3) {
+            significantDrift = true;
+        }
+        
+        if (secondDiffAbove || curvatureAbove || significantDrift) {
+            DEBUG_PRINTF("Needs calibration check: secondDiff=%s, curvature=%s, significantDrift=%s\n",
+                         secondDiffAbove ? "YES" : "NO",
+                         curvatureAbove ? "YES" : "NO",
+                         significantDrift ? "YES" : "NO");
+            
+            if (secondDiffAbove && g_weightHistoryCount >= 5) {
+                float avgSecondDiff = Curvature_GetAverageSecondDifference(3);
+                if (avgSecondDiff > WEIGHT_SECOND_DIFF_THRESHOLD * 1.5f) {
+                    DEBUG_PRINTF("Immediate calibration needed: avg second diff %.6f > %.6f\n",
+                                 avgSecondDiff, WEIGHT_SECOND_DIFF_THRESHOLD * 1.5f);
+                    g_driftDetection.calibrationPending = true;
+                    return true;
+                }
+            }
+            
+            if (curvatureAbove && g_driftDetection.consecutiveInflexions >= 2) {
+                DEBUG_PRINTLN("Curvature above threshold with consecutive inflexions - needs calibration");
+                g_driftDetection.calibrationPending = true;
+                return true;
+            }
+        }
+    }
+    
+    return false;
 }
 
 const char* DriftDetection_GetStateString(void) {

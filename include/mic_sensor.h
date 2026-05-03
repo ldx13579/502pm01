@@ -154,6 +154,11 @@ SwarmDetectState_t SwarmDetection_GetState(void);
 bool SwarmDetection_IsSwarmImminent(void);
 const char* SwarmDetection_GetStateString(void);
 
+uint16_t SwarmDetection_CalculateMinutesToSwarm(float energyDropPercent, 
+                                                  float dropDurationMinutes,
+                                                  bool vibrationAbnormal);
+uint16_t SwarmDetection_GetMinutesToSwarm(void);
+
 // ==================== 能量历史管理 ====================
 
 void AudioEnergyHistory_Init(void);
