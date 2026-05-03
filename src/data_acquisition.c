@@ -10,6 +10,7 @@
 DataFilter_t g_dataFilter;
 DataHistory_t g_dataHistory;
 RTCUserData_t g_rtcUserData;
+RTC_Storage_t g_rtcStorage;
 
 // ==================== 数据采集实现 ====================
 
@@ -337,33 +338,201 @@ bool DataFormat_PredictionToJSON(const PredictionResult_t *pred, char *jsonBuffe
     return (written > 0 && written < bufferSize);
 }
 
-// ==================== RTC数据存储 ====================
+// ==================== RTC数据存储 (环形缓冲区实现) ====================
 
 void RTCData_Init(void) {
+    DEBUG_PRINTLN("Initializing RTC storage...");
+    
+    // 初始化RTC存储结构
+    memset(&g_rtcStorage, 0, sizeof(RTC_Storage_t));
+    
+    // 设置魔数
+    g_rtcStorage.control.magic = RTC_MAGIC_NUMBER;
+    
+    // 初始化环形缓冲区指针
+    g_rtcStorage.control.headIndex = 0;
+    g_rtcStorage.control.tailIndex = 0;
+    g_rtcStorage.control.entryCount = 0;
+    
+    // 初始化其他字段
+    g_rtcStorage.control.lastWeight = 0;
+    g_rtcStorage.control.bootCount = 0;
+    g_rtcStorage.control.lastUpdateTime = 0;
+    g_rtcStorage.control.wakeupReason = WAKEUP_REASON_FIRST_BOOT;
+    
+    // 兼容旧的g_rtcUserData结构
     memset(&g_rtcUserData, 0, sizeof(RTCUserData_t));
     g_rtcUserData.magic = RTC_DATA_MAGIC;
     g_rtcUserData.bootCount = 0;
     g_rtcUserData.wakeupReason = WAKEUP_REASON_FIRST_BOOT;
+    
+    DEBUG_PRINTF("RTC storage initialized: %d entry capacity\n", RTC_BUFFER_ENTRIES);
 }
 
-bool RTCData_Save(void) {
-    // ESP8266 RTC内存存储
-    // 注意：实际实现需要使用ESP.getResetReason()和RTC内存API
-    // 这里使用简化版本
+// ==================== RTC环形缓冲区实现 ====================
+
+bool RTCBuffer_AddEntry(const RTC_FeatureEntry_t* entry) {
+    if (entry == NULL) {
+        return false;
+    }
     
+    // 检查魔数是否有效
+    if (g_rtcStorage.control.magic != RTC_MAGIC_NUMBER) {
+        DEBUG_PRINTLN("RTC buffer magic invalid, reinitializing...");
+        RTCData_Init();
+    }
+    
+    uint8_t head = g_rtcStorage.control.headIndex;
+    
+    // 复制数据到缓冲区
+    memcpy(&g_rtcStorage.entries[head], entry, sizeof(RTC_FeatureEntry_t));
+    
+    // 更新时间戳
+    g_rtcStorage.entries[head].timestamp = millis();
+    
+    // 更新头指针 (环形)
+    head = (head + 1) % RTC_BUFFER_ENTRIES;
+    
+    // 检查是否需要覆盖最旧数据
+    if (g_rtcStorage.control.entryCount >= RTC_BUFFER_ENTRIES) {
+        // 缓冲区已满，覆盖最旧数据
+        g_rtcStorage.control.tailIndex = (g_rtcStorage.control.tailIndex + 1) % RTC_BUFFER_ENTRIES;
+        DEBUG_PRINTLN("RTC buffer full, overwriting oldest entry");
+    } else {
+        // 增加计数
+        g_rtcStorage.control.entryCount++;
+    }
+    
+    g_rtcStorage.control.headIndex = head;
+    g_rtcStorage.control.lastUpdateTime = millis();
+    
+    DEBUG_PRINTF("RTC entry added at index %d, count: %d\n",
+                 (head - 1 + RTC_BUFFER_ENTRIES) % RTC_BUFFER_ENTRIES,
+                 g_rtcStorage.control.entryCount);
+    
+    return true;
+}
+
+bool RTCBuffer_GetLatest(RTC_FeatureEntry_t* entry) {
+    if (entry == NULL) {
+        return false;
+    }
+    
+    if (g_rtcStorage.control.entryCount == 0) {
+        return false;
+    }
+    
+    // 最新条目在headIndex - 1位置
+    uint8_t latestIndex = (g_rtcStorage.control.headIndex - 1 + RTC_BUFFER_ENTRIES) % RTC_BUFFER_ENTRIES;
+    memcpy(entry, &g_rtcStorage.entries[latestIndex], sizeof(RTC_FeatureEntry_t));
+    
+    return true;
+}
+
+bool RTCBuffer_GetEntry(uint8_t index, RTC_FeatureEntry_t* entry) {
+    if (entry == NULL) {
+        return false;
+    }
+    
+    if (index >= g_rtcStorage.control.entryCount) {
+        return false;
+    }
+    
+    // 计算实际索引 (从最新到最旧)
+    // index 0 = 最新, index 1 = 次新, ...
+    uint8_t actualIndex = (g_rtcStorage.control.headIndex - 1 - index + RTC_BUFFER_ENTRIES) % RTC_BUFFER_ENTRIES;
+    
+    // 确保在有效范围内
+    if (g_rtcStorage.control.entryCount < RTC_BUFFER_ENTRIES) {
+        // 缓冲区未满时，从tailIndex开始
+        if (actualIndex >= g_rtcStorage.control.entryCount) {
+            return false;
+        }
+    }
+    
+    memcpy(entry, &g_rtcStorage.entries[actualIndex], sizeof(RTC_FeatureEntry_t));
+    
+    return true;
+}
+
+uint8_t RTCBuffer_GetCount(void) {
+    return g_rtcStorage.control.entryCount;
+}
+
+void RTCBuffer_Clear(void) {
+    g_rtcStorage.control.headIndex = 0;
+    g_rtcStorage.control.tailIndex = 0;
+    g_rtcStorage.control.entryCount = 0;
+    
+    memset(g_rtcStorage.entries, 0, sizeof(g_rtcStorage.entries));
+    
+    DEBUG_PRINTLN("RTC buffer cleared");
+}
+
+void RTCBuffer_Dump(void) {
+    DEBUG_PRINTLN("\n========== RTC Buffer Dump ==========");
+    DEBUG_PRINTF("Magic: 0x%08lX\n", g_rtcStorage.control.magic);
+    DEBUG_PRINTF("Head: %d, Tail: %d, Count: %d\n",
+                 g_rtcStorage.control.headIndex,
+                 g_rtcStorage.control.tailIndex,
+                 g_rtcStorage.control.entryCount);
+    DEBUG_PRINTF("Boot count: %lu\n", g_rtcStorage.control.bootCount);
+    DEBUG_PRINTF("Last update: %lu ms\n", g_rtcStorage.control.lastUpdateTime);
+    DEBUG_PRINTF("Last weight: %lu (0.1g)\n", g_rtcStorage.control.lastWeight);
+    
+    if (g_rtcStorage.control.entryCount > 0) {
+        DEBUG_PRINTLN("\n--- Entries ---");
+        for (uint8_t i = 0; i < g_rtcStorage.control.entryCount; i++) {
+            RTC_FeatureEntry_t entry;
+            if (RTCBuffer_GetEntry(i, &entry)) {
+                DEBUG_PRINTF("[%d] TS:%lu, W:%.4f, V:%.1fHz, T:%.1fC, B:%.2fV, Risk:%.1f\n",
+                             i,
+                             entry.timestamp,
+                             entry.weightChangeRate,
+                             entry.vibrationFrequency,
+                             entry.avgTemperature,
+                             entry.batteryVoltage,
+                             entry.swarmRiskScore);
+            }
+        }
+    }
+    DEBUG_PRINTLN("=======================================\n");
+}
+
+// ==================== 旧版RTC数据函数 (向后兼容) ====================
+
+bool RTCData_Save(void) {
+    // 更新旧版g_rtcUserData (用于向后兼容)
     g_rtcUserData.magic = RTC_DATA_MAGIC;
-    DEBUG_PRINTF("RTC data saved: bootCount=%lu, lastWeight=%.3f\n",
-                 g_rtcUserData.bootCount, g_rtcUserData.lastWeight);
+    g_rtcUserData.bootCount = g_rtcStorage.control.bootCount;
+    g_rtcUserData.wakeupReason = g_rtcStorage.control.wakeupReason;
+    g_rtcUserData.lastWeight = (float)g_rtcStorage.control.lastWeight * 0.1f;
+    g_rtcUserData.lastUpdateTime = g_rtcStorage.control.lastUpdateTime;
+    
+    DEBUG_PRINTF("RTC data saved: bootCount=%lu, entries=%d\n",
+                 g_rtcStorage.control.bootCount,
+                 g_rtcStorage.control.entryCount);
     
     return true;
 }
 
 bool RTCData_Load(void) {
-    // 简化实现
-    // 实际应用中需要从RTC_USER内存读取
+    // 检查魔数
+    if (g_rtcStorage.control.magic != RTC_MAGIC_NUMBER) {
+        DEBUG_PRINTLN("RTC magic not found, starting fresh");
+        return false;
+    }
     
-    DEBUG_PRINTF("RTC data loaded: magic=0x%08lX, bootCount=%lu\n",
-                 g_rtcUserData.magic, g_rtcUserData.bootCount);
+    // 同步旧版g_rtcUserData
+    g_rtcUserData.magic = RTC_DATA_MAGIC;
+    g_rtcUserData.bootCount = g_rtcStorage.control.bootCount;
+    g_rtcUserData.wakeupReason = g_rtcStorage.control.wakeupReason;
+    g_rtcUserData.lastWeight = (float)g_rtcStorage.control.lastWeight * 0.1f;
+    g_rtcUserData.lastUpdateTime = g_rtcStorage.control.lastUpdateTime;
     
-    return (g_rtcUserData.magic == RTC_DATA_MAGIC);
+    DEBUG_PRINTF("RTC data loaded: bootCount=%lu, entries=%d\n",
+                 g_rtcStorage.control.bootCount,
+                 g_rtcStorage.control.entryCount);
+    
+    return true;
 }

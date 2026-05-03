@@ -83,20 +83,60 @@ bool DataFormat_PredictionToJSON(const PredictionResult_t *pred, char *jsonBuffe
 
 // ==================== RTC数据存储 ====================
 
-typedef struct {
-    uint32_t magic;
-    float lastWeight;
-    float lastVibrationFreq;
-    uint32_t lastVibrationCount;
-    uint32_t bootCount;
-    uint8_t wakeupReason;
-    uint32_t lastUpdateTime;
-} RTCUserData_t;
+#define RTC_MAGIC_NUMBER      0x5EEC0BEE
+#define RTC_BUFFER_ENTRIES    8        // RTC缓冲区条目数 (约128字节/条目，共1KB)
+#define RTC_ENTRY_SIZE        128      // 每个条目的大小
 
+// RTC压缩特征向量 (用于RTC环形缓冲区)
+typedef struct {
+    float weightChangeRate;      // 重量变化率
+    float vibrationFrequency;    // 振动频率
+    float spectralCentroid;      // 频谱质心
+    float swarmRiskScore;        // 分蜂风险分数
+    float avgTemperature;        // 平均温度
+    float batteryVoltage;        // 电池电压
+    
+    uint32_t timestamp;          // 时间戳
+    uint16_t vibrationCount;     // 振动计数
+    uint8_t wakeupReason;        // 唤醒原因
+    uint8_t reserved[5];         // 保留字节，对齐到32字节
+} RTC_FeatureEntry_t;
+
+// RTC环形缓冲区控制结构
+typedef struct {
+    uint32_t magic;              // 魔数 0x5EEC0BEE
+    uint8_t headIndex;           // 头索引 (下一个写入位置)
+    uint8_t tailIndex;           // 尾索引 (最旧数据位置)
+    uint8_t entryCount;          // 有效条目数
+    uint8_t reserved1;           // 保留
+    
+    uint32_t lastWeight;         // 上次重量 (整数表示，单位0.1g)
+    uint32_t bootCount;          // 启动计数
+    uint32_t lastUpdateTime;     // 最后更新时间
+    
+    uint8_t wakeupReason;        // 唤醒原因
+    uint8_t reserved2[3];        // 保留，对齐到32字节
+} RTC_BufferControl_t;
+
+// RTC完整数据结构 (控制结构 + 环形缓冲区)
+typedef struct {
+    RTC_BufferControl_t control;
+    RTC_FeatureEntry_t entries[RTC_BUFFER_ENTRIES];
+} RTC_Storage_t;
+
+extern RTC_Storage_t g_rtcStorage;
 extern RTCUserData_t g_rtcUserData;
 
 bool RTCData_Save(void);
 bool RTCData_Load(void);
 void RTCData_Init(void);
+
+// RTC环形缓冲区函数
+bool RTCBuffer_AddEntry(const RTC_FeatureEntry_t* entry);
+bool RTCBuffer_GetLatest(RTC_FeatureEntry_t* entry);
+bool RTCBuffer_GetEntry(uint8_t index, RTC_FeatureEntry_t* entry);
+uint8_t RTCBuffer_GetCount(void);
+void RTCBuffer_Clear(void);
+void RTCBuffer_Dump(void);
 
 #endif // DATA_ACQUISITION_H

@@ -2,6 +2,7 @@
 #include "config.h"
 #include "fft_analyzer.h"
 #include <Arduino.h>
+#include <user_interface.h>
 
 // ==================== 压电振动传感器实现 (带FFT分析) ====================
 
@@ -10,6 +11,10 @@
 #define ZERO_CROSSING_THRESHOLD   10
 #define ADC_SAMPLE_INTERVAL_US    (1000000 / FFT_SAMPLE_RATE)  // 采样间隔微秒
 
+// ESP8266 Timer1 配置
+#define TIMER1_FREQ               FFT_SAMPLE_RATE
+#define TIMER1_RELOAD             (80000000UL / TIMER1_FREQ)  // 80MHz CPU时钟
+
 static bool g_vibrationInitialized = false;
 static volatile bool g_isSampling = false;
 static volatile bool g_useFFT = true;
@@ -17,17 +22,108 @@ static volatile uint32_t g_vibrationCount = 0;
 static volatile uint32_t g_sampleIndex = 0;
 static unsigned long g_sampleStartTime = 0;
 
-static int16_t g_sampleBuffer[VIBRATION_BUFFER_SIZE];
-static uint32_t g_zeroCrossings = 0;
-static int16_t g_lastSample = 0;
+static volatile int16_t g_sampleBuffer[VIBRATION_BUFFER_SIZE];
+static volatile uint32_t g_zeroCrossings = 0;
+static volatile int16_t g_lastSample = 0;
 static float g_lastFFTFrequency = 0.0f;
 static float g_lastFFTEnergy = 0.0f;
 static float g_lastSwarmRisk = 0.0f;
 static float g_lastActivityScore = 0.0f;
 
 static unsigned long g_lastSampleTime = 0;
+static bool g_timerEnabled = false;
 
 void IRAM_ATTR Vibration_TimerISR(void);
+static void Vibration_EnableTimerInterrupt(void);
+static void Vibration_DisableTimerInterrupt(void);
+
+// ==================== 定时器中断服务程序 (IRAM_ATTR放在RAM中) ====================
+
+void IRAM_ATTR Vibration_TimerISR(void) {
+    if (!g_isSampling) return;
+    
+    // 在中断中读取ADC值
+    // 注意: ESP8266的analogRead在中断中可能不稳定
+    // 实际项目中可能需要使用更底层的ADC API
+    
+    int16_t rawValue = system_adc_read();
+    int16_t sample = rawValue - 512;  // 移除直流偏置
+    
+    // 实时写入FFT输入数组 (直接写入g_fftBuffer.raw)
+    if (g_sampleIndex < FFT_SAMPLE_COUNT) {
+        g_fftBuffer.raw[g_sampleIndex] = sample;
+        g_sampleIndex++;
+    }
+    
+    // 同时写入传统缓冲区
+    if (g_sampleIndex < VIBRATION_BUFFER_SIZE) {
+        g_sampleBuffer[g_sampleIndex - 1] = sample;
+    }
+    
+    // 过零点检测
+    if ((g_lastSample > 0 && sample <= 0) || (g_lastSample < 0 && sample >= 0)) {
+        g_zeroCrossings++;
+    }
+    
+    // 振动事件检测
+    if (abs(sample) > VIBRATION_DETECT_THRESHOLD) {
+        g_vibrationCount++;
+    }
+    
+    g_lastSample = sample;
+    
+    // 检查缓冲区是否已满
+    if (g_sampleIndex >= FFT_SAMPLE_COUNT) {
+        g_fftBuffer.isReady = true;
+        // 注意: 中断中不能执行FFT计算，需要在主循环中处理
+    }
+}
+
+// ==================== 定时器中断控制 ====================
+
+static void Vibration_EnableTimerInterrupt(void) {
+    if (g_timerEnabled) return;
+    
+    DEBUG_PRINTLN("Enabling timer1 interrupt for ADC sampling...");
+    
+    // 配置Timer1
+    // Timer1 是一个23位计数器，运行在80MHz (除以1或16)
+    
+    // 停止Timer1
+    timer1_disable();
+    
+    // 附加中断服务程序
+    timer1_attachInterrupt(Vibration_TimerISR);
+    
+    // 设置自动重装模式
+    // FRC1_LOAD = reload值, FRC1_COUNT = 当前计数值
+    // 计数到0时产生中断，然后自动重装
+    
+    // 设置Timer1预分频器: TIM_DIV1 (80MHz) 或 TIM_DIV16 (5MHz)
+    // 对于200Hz采样率，使用TIM_DIV16 (5MHz)更合适
+    // reload = 5000000 / 200 = 25000
+    
+    uint32_t reloadValue = TIMER1_RELOAD;
+    
+    timer1_enable(TIM_DIV16, TIM_EDGE, TIM_LOOP);
+    timer1_write(reloadValue);
+    
+    g_timerEnabled = true;
+    
+    DEBUG_PRINTF("Timer1 enabled: reload=%u, freq=%d Hz\n",
+                 reloadValue, TIMER1_FREQ);
+}
+
+static void Vibration_DisableTimerInterrupt(void) {
+    if (!g_timerEnabled) return;
+    
+    DEBUG_PRINTLN("Disabling timer1 interrupt...");
+    
+    timer1_disable();
+    g_timerEnabled = false;
+    
+    DEBUG_PRINTLN("Timer1 disabled");
+}
 
 // ==================== 精确ADC采样控制 ====================
 
@@ -46,6 +142,9 @@ static bool Vibration_StartPreciseSampling(void) {
     g_sampleStartTime = micros();
     g_lastSampleTime = g_sampleStartTime;
     
+    // 启用定时器中断进行ADC采样
+    Vibration_EnableTimerInterrupt();
+    
     DEBUG_PRINTF("Sample rate: %d Hz, Interval: %d us\n",
                  FFT_SAMPLE_RATE, ADC_SAMPLE_INTERVAL_US);
     
@@ -55,52 +154,24 @@ static bool Vibration_StartPreciseSampling(void) {
 static void Vibration_PerformSampling(void) {
     if (!g_isSampling) return;
     
-    unsigned long currentTime = micros();
-    
-    // 检查是否到达采样时间
-    if ((currentTime - g_lastSampleTime) >= ADC_SAMPLE_INTERVAL_US) {
-        // 读取ADC值 (移除直流偏置)
-        int16_t rawValue = analogRead(VIBRATION_SENSOR_PIN);
-        int16_t sample = rawValue - 512;  // 居中到0
+    // 检查FFT缓冲区是否已满 (由中断服务程序设置)
+    if (g_fftBuffer.isReady) {
+        DEBUG_PRINTLN("FFT buffer full, performing analysis...");
         
-        // 添加到FFT缓冲区
-        FFT_AddSample(sample);
+        // 停止定时器中断
+        Vibration_DisableTimerInterrupt();
         
-        // 同时添加到传统缓冲区
-        if (g_sampleIndex < VIBRATION_BUFFER_SIZE) {
-            g_sampleBuffer[g_sampleIndex] = sample;
-            g_sampleIndex++;
-        }
+        // 执行FFT分析
+        FFT_ComputeFFT();
         
-        // 过零点检测
-        if ((g_lastSample > 0 && sample <= 0) || (g_lastSample < 0 && sample >= 0)) {
-            g_zeroCrossings++;
-        }
+        // 获取结果
+        g_lastFFTFrequency = FFT_GetDominantFrequency();
+        g_lastFFTEnergy = FFT_GetTotalEnergy();
+        g_lastSwarmRisk = FFT_GetSwarmRiskScore();
+        g_lastActivityScore = FFT_GetBeeActivityScore();
         
-        // 振动事件检测
-        if (abs(sample) > VIBRATION_DETECT_THRESHOLD) {
-            g_vibrationCount++;
-        }
-        
-        g_lastSample = sample;
-        g_lastSampleTime = currentTime;
-        
-        // 检查FFT缓冲区是否已满
-        if (FFT_IsBufferFull()) {
-            DEBUG_PRINTLN("FFT buffer full, performing analysis...");
-            
-            // 执行FFT分析
-            FFT_ComputeFFT();
-            
-            // 获取结果
-            g_lastFFTFrequency = FFT_GetDominantFrequency();
-            g_lastFFTEnergy = FFT_GetTotalEnergy();
-            g_lastSwarmRisk = FFT_GetSwarmRiskScore();
-            g_lastActivityScore = FFT_GetBeeActivityScore();
-            
-            // 打印详细结果
-            FFT_DebugPrintResult();
-        }
+        // 打印详细结果
+        FFT_DebugPrintResult();
     }
 }
 
@@ -173,6 +244,9 @@ static bool Vibration_StopSample(void) {
         return false;
     }
     
+    // 禁用定时器中断
+    Vibration_DisableTimerInterrupt();
+    
     g_isSampling = false;
     
     // 熄灭状态LED
@@ -182,7 +256,7 @@ static bool Vibration_StopSample(void) {
     
     // 如果FFT缓冲区未满但已有数据，尝试执行分析
     if (g_useFFT && !FFT_IsBufferFull() && g_sampleIndex > 0) {
-        DEBUG_PRINTLN("FFT buffer not full but has data");
+        DEBUG_PRINTF("FFT buffer not full, using %d samples\n", g_sampleIndex);
     }
     
     DEBUG_PRINTLN("Vibration sampling stopped");
