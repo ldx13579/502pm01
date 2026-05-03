@@ -1029,3 +1029,316 @@ void PredictionModel_ConvertToFeatureVector(const ModelFeatures_t *features,
     outVector->timestamp = features->timestamp;
     outVector->sampleCount = 1;
 }
+
+// ==================== 分蜂热预警 (基于音频分析) ====================
+
+static SwarmWarning_t g_swarmWarning;
+static bool g_swarmWarningInitialized = false;
+
+bool SwarmWarning_Init(void) {
+    if (g_swarmWarningInitialized) {
+        DEBUG_PRINTLN("Swarm warning already initialized");
+        return true;
+    }
+    
+    DEBUG_PRINTLN("Initializing swarm warning system...");
+    
+    memset(&g_swarmWarning, 0, sizeof(SwarmWarning_t));
+    g_swarmWarning.level = SWARM_WARN_NONE;
+    g_swarmWarning.minutesToSwarm = 99;
+    
+    if (!MicSensor_Init()) {
+        DEBUG_PRINTLN("Warning: Mic sensor init failed");
+    }
+    
+    WeightHistory_Init();
+    DriftDetection_Init();
+    AutoCalibration_Init();
+    
+    g_swarmWarningInitialized = true;
+    
+    DEBUG_PRINTLN("Swarm warning system initialized");
+    DEBUG_PRINTF("Warning config: audio=%.0f%%, vibration=%.0f%%, weight=%.0f%%, env=%.0f%%\n",
+                 SWARM_AUDIO_WEIGHT * 100,
+                 SWARM_VIBRATION_WEIGHT * 100,
+                 SWARM_WEIGHT_WEIGHT * 100,
+                 SWARM_ENV_WEIGHT * 100);
+    
+    return true;
+}
+
+void SwarmWarning_Reset(void) {
+    memset(&g_swarmWarning, 0, sizeof(SwarmWarning_t));
+    g_swarmWarning.level = SWARM_WARN_NONE;
+    g_swarmWarning.minutesToSwarm = 99;
+    
+    MicSensor_Reset();
+    SwarmDetection_Reset();
+    WeightHistory_Clear();
+    DriftDetection_Reset();
+    
+    DEBUG_PRINTLN("Swarm warning system reset");
+}
+
+float SwarmWarning_CalculateRiskScore(const SensorData_t *sensorData) {
+    if (sensorData == NULL) return 0.0f;
+    
+    float riskScore = 0.0f;
+    float totalWeight = 0.0f;
+    
+    float audioDropPercent = SwarmDetection_GetEnergyDropPercent();
+    if (audioDropPercent >= SWARM_ENERGY_DROP_THRESHOLD) {
+        float audioScore = (audioDropPercent - SWARM_ENERGY_DROP_THRESHOLD) / (1.0f - SWARM_ENERGY_DROP_THRESHOLD);
+        audioScore = Regression_Clamp(audioScore, 0.0f, 1.0f);
+        riskScore += audioScore * SWARM_AUDIO_WEIGHT;
+        totalWeight += SWARM_AUDIO_WEIGHT;
+        
+        DEBUG_PRINTF("Audio risk: %.2f (drop: %.1f%%)\n", audioScore, audioDropPercent * 100);
+    }
+    
+    if (sensorData->vibrationFrequency > 0) {
+        float vibrationScore = 0.0f;
+        
+        if (sensorData->vibrationFrequency > 250.0f) {
+            vibrationScore = (sensorData->vibrationFrequency - 250.0f) / 150.0f;
+            vibrationScore = Regression_Clamp(vibrationScore, 0.0f, 1.0f);
+        }
+        
+        if (sensorData->vibrationCount > 200) {
+            vibrationScore += 0.3f;
+            vibrationScore = Regression_Clamp(vibrationScore, 0.0f, 1.0f);
+        }
+        
+        riskScore += vibrationScore * SWARM_VIBRATION_WEIGHT;
+        totalWeight += SWARM_VIBRATION_WEIGHT;
+        
+        if (vibrationScore > 0) {
+            DEBUG_PRINTF("Vibration risk: %.2f (freq: %.1fHz, count: %lu)\n",
+                         vibrationScore, sensorData->vibrationFrequency, sensorData->vibrationCount);
+        }
+    }
+    
+    if (sensorData->weight > 0) {
+        float weightScore = 0.0f;
+        
+        if (WeightHistory_GetCount() >= 3) {
+            float weightTrend = Curvature_CalculateFirstDerivative(3);
+            if (weightTrend < -0.001f) {
+                weightScore = fabs(weightTrend) / 0.01f;
+                weightScore = Regression_Clamp(weightScore, 0.0f, 1.0f);
+            }
+        }
+        
+        riskScore += weightScore * SWARM_WEIGHT_WEIGHT;
+        totalWeight += SWARM_WEIGHT_WEIGHT;
+        
+        if (weightScore > 0) {
+            DEBUG_PRINTF("Weight risk: %.2f\n", weightScore);
+        }
+    }
+    
+    float tempScore = 0.0f;
+    if (sensorData->temperature >= 18.0f && sensorData->temperature <= 30.0f) {
+        tempScore = 1.0f;
+    } else if (sensorData->temperature >= 15.0f && sensorData->temperature <= 35.0f) {
+        tempScore = 0.5f;
+    }
+    
+    riskScore += tempScore * SWARM_ENV_WEIGHT;
+    totalWeight += SWARM_ENV_WEIGHT;
+    
+    if (totalWeight > 0) {
+        riskScore /= totalWeight;
+    }
+    
+    riskScore = Regression_Clamp(riskScore, 0.0f, 1.0f);
+    
+    DEBUG_PRINTF("Total swarm risk score: %.2f/1.00\n", riskScore);
+    
+    return riskScore;
+}
+
+bool SwarmWarning_Update(const SensorData_t *sensorData, SwarmWarning_t *warning) {
+    if (!g_swarmWarningInitialized) {
+        if (!SwarmWarning_Init()) {
+            return false;
+        }
+    }
+    
+    if (sensorData == NULL) return false;
+    
+    g_swarmWarning.warningTime = millis();
+    
+    if (sensorData->weight > 0) {
+        WeightHistory_Add(sensorData->weight, sensorData->temperature);
+    }
+    
+    if (MicSensor_IsBufferFull()) {
+        MicSensor_StopSampling();
+        MicFFT_ComputeFFT();
+        
+        float swarmBandEnergy = MicFFT_GetSwarmBandEnergy();
+        g_swarmWarning.audioEnergyDrop = SwarmDetection_GetEnergyDropPercent();
+        
+        SwarmDetection_Update(swarmBandEnergy, false);
+        
+        g_swarmWarning.audioDropDuration = (float)SwarmDetection_GetDropDuration() / 60000.0f;
+    }
+    
+    g_swarmWarning.vibrationAbnormal = (sensorData->vibrationFrequency > 250.0f) ||
+                                        (sensorData->vibrationCount > 200);
+    
+    if (WeightHistory_GetCount() >= 3) {
+        g_swarmWarning.weightTrend = Curvature_CalculateFirstDerivative(3);
+    }
+    
+    InflectionPoint_t inflection;
+    if (Curvature_FindInflectionPoint(&inflection)) {
+        if (Curvature_IsSignificantDrift(&inflection)) {
+            DriftDetection_Update(sensorData->weight);
+        }
+    }
+    
+    g_swarmWarning.totalRiskScore = SwarmWarning_CalculateRiskScore(sensorData);
+    
+    if (g_swarmWarning.totalRiskScore >= 0.85f) {
+        g_swarmWarning.level = SWARM_WARN_IMMINENT;
+        g_swarmWarning.minutesToSwarm = 30;
+    } else if (g_swarmWarning.totalRiskScore >= 0.70f) {
+        g_swarmWarning.level = SWARM_WARN_ATTENTION;
+        g_swarmWarning.minutesToSwarm = 60;
+    } else if (g_swarmWarning.totalRiskScore >= 0.40f) {
+        g_swarmWarning.level = SWARM_WARN_MONITORING;
+        g_swarmWarning.minutesToSwarm = 120;
+    } else {
+        g_swarmWarning.level = SWARM_WARN_NONE;
+        g_swarmWarning.minutesToSwarm = 99;
+    }
+    
+    if (SwarmDetection_IsSwarmImminent()) {
+        g_swarmWarning.level = SWARM_WARN_IMMINENT;
+        g_swarmWarning.minutesToSwarm = 15;
+        
+        snprintf(g_swarmWarning.warningMessage, sizeof(g_swarmWarning.warningMessage),
+                 "SWARM IMMINENT! Audio energy dropped %.0f%% for %.1f min. Check hive immediately!",
+                 g_swarmWarning.audioEnergyDrop * 100,
+                 g_swarmWarning.audioDropDuration);
+    } else if (g_swarmWarning.level == SWARM_WARN_IMMINENT) {
+        snprintf(g_swarmWarning.warningMessage, sizeof(g_swarmWarning.warningMessage),
+                 "High swarm risk (%.0f%%). Prepare for swarm in ~%d min.",
+                 g_swarmWarning.totalRiskScore * 100,
+                 g_swarmWarning.minutesToSwarm);
+    } else if (g_swarmWarning.level == SWARM_WARN_ATTENTION) {
+        snprintf(g_swarmWarning.warningMessage, sizeof(g_swarmWarning.warningMessage),
+                 "Elevated swarm activity detected. Monitor closely.");
+    } else if (g_swarmWarning.level == SWARM_WARN_MONITORING) {
+        snprintf(g_swarmWarning.warningMessage, sizeof(g_swarmWarning.warningMessage),
+                 "Slight abnormal activity. Keep monitoring.");
+    } else {
+        snprintf(g_swarmWarning.warningMessage, sizeof(g_swarmWarning.warningMessage),
+                 "Normal hive activity. Risk: %.0f%%",
+                 g_swarmWarning.totalRiskScore * 100);
+    }
+    
+    if (warning != NULL) {
+        memcpy(warning, &g_swarmWarning, sizeof(SwarmWarning_t));
+    }
+    
+    DEBUG_PRINTF("Swarm warning update: level=%s, risk=%.2f, msg=%s\n",
+                 SwarmWarning_GetLevelString(g_swarmWarning.level),
+                 g_swarmWarning.totalRiskScore,
+                 g_swarmWarning.warningMessage);
+    
+    return (g_swarmWarning.level >= SWARM_WARN_ATTENTION);
+}
+
+bool SwarmWarning_IsSwarmImminent(void) {
+    return (g_swarmWarning.level == SWARM_WARN_IMMINENT) ||
+           SwarmDetection_IsSwarmImminent();
+}
+
+SwarmWarningLevel_t SwarmWarning_GetLevel(void) {
+    return g_swarmWarning.level;
+}
+
+const char* SwarmWarning_GetLevelString(SwarmWarningLevel_t level) {
+    switch (level) {
+        case SWARM_WARN_NONE: return "NONE";
+        case SWARM_WARN_MONITORING: return "MONITORING";
+        case SWARM_WARN_ATTENTION: return "ATTENTION";
+        case SWARM_WARN_IMMINENT: return "IMMINENT";
+        default: return "UNKNOWN";
+    }
+}
+
+// ==================== 麦克风音频分析集成 ====================
+
+bool AudioAnalysis_StartSampling(void) {
+    return MicSensor_StartSampling();
+}
+
+bool AudioAnalysis_StopSampling(void) {
+    return MicSensor_StopSampling();
+}
+
+bool AudioAnalysis_ProcessFrame(void) {
+    if (!MicSensor_IsBufferFull()) {
+        return false;
+    }
+    
+    MicSensor_StopSampling();
+    MicFFT_ComputeFFT();
+    MicFFT_DebugPrintResult();
+    
+    float swarmEnergy = MicFFT_GetSwarmBandEnergy();
+    SwarmDetection_Update(swarmEnergy, false);
+    
+    return true;
+}
+
+float AudioAnalysis_GetSwarmBandEnergy(void) {
+    return MicFFT_GetSwarmBandEnergy();
+}
+
+float AudioAnalysis_GetEnergyDropPercent(void) {
+    return SwarmDetection_GetEnergyDropPercent();
+}
+
+uint32_t AudioAnalysis_GetDropDuration(void) {
+    return SwarmDetection_GetDropDuration();
+}
+
+// ==================== 重量曲率校准集成 ====================
+
+bool WeightCalibration_Process(const SensorData_t *sensorData) {
+    if (sensorData == NULL) return false;
+    
+    if (sensorData->weight > 0) {
+        WeightHistory_Add(sensorData->weight, sensorData->temperature);
+    }
+    
+    DriftDetection_Update(sensorData->weight);
+    
+    return AutoCalibration_Process();
+}
+
+bool WeightCalibration_NeedsAutoTare(void) {
+    return DriftDetection_NeedsCalibration();
+}
+
+float WeightCalibration_GetDriftAmount(void) {
+    return DriftDetection_GetTotalDrift();
+}
+
+float WeightCalibration_GetDriftRate(void) {
+    return DriftDetection_GetDriftRate();
+}
+
+bool WeightCalibration_PerformAutoTare(void) {
+    if (!AutoCalibration_CanCalibrate()) {
+        DEBUG_PRINTLN("Cannot calibrate now - cooldown or weight not stable");
+        return false;
+    }
+    
+    return AutoCalibration_PerformTare();
+}

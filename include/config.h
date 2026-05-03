@@ -41,6 +41,23 @@
 #define VIBRATION_SENSOR_PIN    14      // D5
 #define VIBRATION_LED_PIN       4       // D2
 
+// 驻极体麦克风 (工蜂振翅音频采集)
+#define MIC_SENSOR_PIN          A0      // ADC0 (可与电池/太阳能复用，通过开关切换)
+#define MIC_SAMPLE_RATE_HZ      1000    // 音频采样频率1000Hz (覆盖200-300Hz)
+#define MIC_FFT_SIZE            256     // FFT采样点数
+#define MIC_ANALYSIS_DURATION_MS 2000   // 每次音频分析持续时间
+
+// 分蜂热预警参数 (基于音频特征)
+#define SWARM_BAND_MIN_FREQ     200.0f  // 工蜂振翅特征频段下限
+#define SWARM_BAND_MAX_FREQ     300.0f  // 工蜂振翅特征频段上限
+#define SWARM_ENERGY_DROP_THRESHOLD 0.20f  // 能量突降阈值 (20%)
+#define SWARM_DROP_DURATION_MIN  600000  // 持续时间阈值 (10分钟 = 600000ms)
+
+// 重量校准参数
+#define WEIGHT_CURVATURE_WINDOW  10      // 曲率计算窗口大小
+#define WEIGHT_CURVATURE_THRESHOLD 0.001f // 曲率拐点检测阈值
+#define WEIGHT_CALIBRATION_INTERVAL 3600000  // 自动校准检查间隔 (1小时)
+
 // 太阳能/电源管理
 #define SOLAR_ADC_PIN           A0      // ADC0
 #define BATTERY_ADC_PIN         A0      // 复用ADC，通过开关切换

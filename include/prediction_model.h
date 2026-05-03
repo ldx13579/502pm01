@@ -8,6 +8,8 @@
 #include "persistent_storage.h"
 #include "online_regression.h"
 #include "fft_analyzer.h"
+#include "mic_sensor.h"
+#include "weight_calibration.h"
 
 // ==================== 模型配置 ====================
 
@@ -16,6 +18,37 @@
 #define ESCAPE_PREDICTION_THRESHOLD 0.65f
 #define HONEY_PRODUCTION_THRESHOLD  0.55f
 #define ESCAPE_PREDICTION_HOURS     24
+
+// ==================== 分蜂热预警配置 ====================
+
+#define SWARM_WARNING_HOURS         1       // 提前1小时预警
+#define SWARM_AUDIO_WEIGHT          0.40f   // 音频特征权重
+#define SWARM_VIBRATION_WEIGHT      0.35f   // 振动特征权重
+#define SWARM_WEIGHT_WEIGHT         0.15f   // 重量特征权重
+#define SWARM_ENV_WEIGHT            0.10f   // 环境特征权重
+
+// ==================== 分蜂热预警状态 ====================
+
+typedef enum {
+    SWARM_WARN_NONE = 0,
+    SWARM_WARN_MONITORING = 1,
+    SWARM_WARN_ATTENTION = 2,
+    SWARM_WARN_IMMINENT = 3
+} SwarmWarningLevel_t;
+
+typedef struct {
+    SwarmWarningLevel_t level;
+    uint32_t warningTime;
+    uint8_t minutesToSwarm;
+    
+    float audioEnergyDrop;      // 音频能量下降百分比
+    float audioDropDuration;     // 持续时间(分钟)
+    bool vibrationAbnormal;      // 振动是否异常
+    float weightTrend;           // 重量趋势
+    
+    float totalRiskScore;
+    char warningMessage[128];
+} SwarmWarning_t;
 
 // ==================== 特征定义 ====================
 
@@ -168,5 +201,32 @@ void PredictionModel_PrintModelStats(void);
 void PredictionModel_ConvertToFeatureVector(const ModelFeatures_t *features,
                                               const SensorData_t *sensorData,
                                               FeatureVector_t *outVector);
+
+// ==================== 分蜂热预警 (基于音频分析) ====================
+
+bool SwarmWarning_Init(void);
+void SwarmWarning_Reset(void);
+bool SwarmWarning_Update(const SensorData_t *sensorData, SwarmWarning_t *warning);
+float SwarmWarning_CalculateRiskScore(const SensorData_t *sensorData);
+bool SwarmWarning_IsSwarmImminent(void);
+SwarmWarningLevel_t SwarmWarning_GetLevel(void);
+const char* SwarmWarning_GetLevelString(SwarmWarningLevel_t level);
+
+// ==================== 麦克风音频分析集成 ====================
+
+bool AudioAnalysis_StartSampling(void);
+bool AudioAnalysis_StopSampling(void);
+bool AudioAnalysis_ProcessFrame(void);
+float AudioAnalysis_GetSwarmBandEnergy(void);
+float AudioAnalysis_GetEnergyDropPercent(void);
+uint32_t AudioAnalysis_GetDropDuration(void);
+
+// ==================== 重量曲率校准集成 ====================
+
+bool WeightCalibration_Process(const SensorData_t *sensorData);
+bool WeightCalibration_NeedsAutoTare(void);
+float WeightCalibration_GetDriftAmount(void);
+float WeightCalibration_GetDriftRate(void);
+bool WeightCalibration_PerformAutoTare(void);
 
 #endif // PREDICTION_MODEL_H
