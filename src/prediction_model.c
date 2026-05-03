@@ -1,6 +1,8 @@
 #include "prediction_model.h"
 #include "data_acquisition.h"
 #include "config.h"
+#include "online_regression.h"
+#include "persistent_storage.h"
 #include <Arduino.h>
 #include <string.h>
 #include <math.h>
@@ -11,22 +13,47 @@ ModelParameters_t g_modelParams;
 FeatureWindow_t g_featureWindow;
 
 static bool g_modelInitialized = false;
-static const char* MODEL_VERSION = "1.0.0-lightweight";
+static const char* MODEL_VERSION = "2.0.0-online-regression";
+static bool g_regressionModelsInitialized = false;
 
 // ==================== 模型初始化 ====================
+
+bool PredictionModel_InitRegressionModels(void) {
+    if (g_regressionModelsInitialized) {
+        DEBUG_PRINTLN("Regression models already initialized");
+        return true;
+    }
+    
+    DEBUG_PRINTLN("Initializing online regression models...");
+    
+    if (!Regression_Init()) {
+        DEBUG_PRINTLN("Failed to initialize regression models");
+        return false;
+    }
+    
+    g_regressionModelsInitialized = true;
+    
+    if (Storage_GetEntryCount() >= TRAINING_MIN_SAMPLES) {
+        DEBUG_PRINTLN("Training models from historical data...");
+        PredictionModel_TrainFromHistory(168);
+    }
+    
+    DEBUG_PRINTLN("Regression models initialized");
+    return true;
+}
 
 bool PredictionModel_Init(void) {
     DEBUG_PRINTLN("Initializing prediction model...");
     
-    // 加载默认参数
     PredictionModel_LoadDefaultParams();
     
-    // 初始化特征窗口
     memset(&g_featureWindow, 0, sizeof(FeatureWindow_t));
     g_featureWindow.head = 0;
     g_featureWindow.count = 0;
     
     g_modelInitialized = true;
+    
+    PredictionModel_InitRegressionModels();
     
     DEBUG_PRINTF("Prediction model initialized, version: %s\n", MODEL_VERSION);
     DEBUG_PRINTF("Model window size: %d\n", MODEL_HISTORY_WINDOW);
@@ -36,6 +63,8 @@ bool PredictionModel_Init(void) {
 
 void PredictionModel_Deinit(void) {
     g_modelInitialized = false;
+    g_regressionModelsInitialized = false;
+    Regression_Deinit();
     DEBUG_PRINTLN("Prediction model deinitialized");
 }
 
@@ -47,6 +76,10 @@ void PredictionModel_Reset(void) {
     g_featureWindow.count = 0;
     
     PredictionModel_LoadDefaultParams();
+    Regression_ResetAll();
+    
+    g_regressionModelsInitialized = false;
+    PredictionModel_InitRegressionModels();
     
     DEBUG_PRINTLN("Prediction model reset complete");
 }
@@ -56,21 +89,109 @@ void PredictionModel_Reset(void) {
 void PredictionModel_LoadDefaultParams(void) {
     DEBUG_PRINTLN("Loading default model parameters...");
     
-    // 逃逸预警参数
     g_modelParams.escapeWeightThreshold = ESCAPE_WEIGHT_DECREASE_RATE;
     g_modelParams.escapeVibrationThreshold = ESCAPE_VIBRATION_INCREASE_RATE;
     g_modelParams.escapeTemperatureMin = 15.0f;
     g_modelParams.escapeTemperatureMax = 35.0f;
     
-    // 产蜜期预测参数
     g_modelParams.honeyWeightGainRate = HONEY_PRODUCTION_WEIGHT_GAIN;
     g_modelParams.honeyVibrationStability = HONEY_PRODUCTION_VIBRATION_STABLE;
     g_modelParams.honeyTemperatureOptimal = 25.0f;
     
-    g_modelParams.modelVersion = 1.0f;
+    g_modelParams.modelVersion = 2.0f;
     g_modelParams.lastUpdateTime = millis();
     
+    g_modelParams.adaptiveEscapeThreshold = ESCAPE_PREDICTION_THRESHOLD;
+    g_modelParams.adaptiveHoneyThreshold = HONEY_PRODUCTION_THRESHOLD;
+    g_modelParams.trainingSampleCount = 0;
+    
     DEBUG_PRINTLN("Default parameters loaded");
+}
+
+// ==================== 从历史数据训练 ====================
+
+bool PredictionModel_TrainFromHistory(uint16_t lastNHours) {
+    if (!g_regressionModelsInitialized) {
+        if (!PredictionModel_InitRegressionModels()) {
+            return false;
+        }
+    }
+    
+    bool escapeTrained = Regression_TrainFromHistory(lastNHours, MODEL_ESCAPE_PREDICTION);
+    bool honeyTrained = Regression_TrainFromHistory(lastNHours, MODEL_HONEY_PRODUCTION);
+    bool weightTrained = Regression_TrainFromHistory(lastNHours, MODEL_WEIGHT_TREND);
+    bool vibrationTrained = Regression_TrainFromHistory(lastNHours, MODEL_VIBRATION_TREND);
+    
+    g_modelParams.trainingSampleCount = g_modelManager.escapeModel.linear.trainingSamples;
+    
+    PredictionModel_UpdateAdaptiveThresholds();
+    
+    DEBUG_PRINTF("Training results: escape=%s, honey=%s, weight=%s, vibration=%s\n",
+                 escapeTrained ? "OK" : "N/A",
+                 honeyTrained ? "OK" : "N/A",
+                 weightTrained ? "OK" : "N/A",
+                 vibrationTrained ? "OK" : "N/A");
+    
+    return escapeTrained || honeyTrained;
+}
+
+// ==================== 在线更新模型 ====================
+
+void PredictionModel_UpdateModelWithSample(const FeatureVector_t *featureVec, 
+                                            bool isEscapeLabel, 
+                                            bool isHoneyLabel) {
+    if (!g_regressionModelsInitialized) {
+        return;
+    }
+    
+    if (featureVec == NULL) {
+        return;
+    }
+    
+    float features[MAX_FEATURES];
+    
+    Regression_ExtractEscapeFeatures(featureVec, features);
+    Regression_TrainLogistic(&g_modelManager.escapeModel, features, isEscapeLabel);
+    
+    Regression_ExtractHoneyFeatures(featureVec, features);
+    Regression_TrainLogistic(&g_modelManager.honeyModel, features, isHoneyLabel);
+    
+    g_modelParams.trainingSampleCount++;
+    
+    DEBUG_PRINTF("Model updated with new sample (escapeLabel=%s, honeyLabel=%s)\n",
+                 isEscapeLabel ? "true" : "false",
+                 isHoneyLabel ? "true" : "false");
+}
+
+// ==================== 自适应阈值 ====================
+
+void PredictionModel_UpdateAdaptiveThresholds(void) {
+    if (!g_regressionModelsInitialized) {
+        return;
+    }
+    
+    float escapeThreshold = Regression_GetAdaptiveThreshold(MODEL_ESCAPE_PREDICTION);
+    float honeyThreshold = Regression_GetAdaptiveThreshold(MODEL_HONEY_PRODUCTION);
+    
+    g_modelParams.adaptiveEscapeThreshold = (g_modelParams.adaptiveEscapeThreshold + escapeThreshold) / 2.0f;
+    g_modelParams.adaptiveHoneyThreshold = (g_modelParams.adaptiveHoneyThreshold + honeyThreshold) / 2.0f;
+    
+    g_modelParams.adaptiveEscapeThreshold = Regression_Clamp(
+        g_modelParams.adaptiveEscapeThreshold, 0.4f, 0.8f);
+    g_modelParams.adaptiveHoneyThreshold = Regression_Clamp(
+        g_modelParams.adaptiveHoneyThreshold, 0.3f, 0.7f);
+    
+    DEBUG_PRINTF("Adaptive thresholds updated: escape=%.3f, honey=%.3f\n",
+                 g_modelParams.adaptiveEscapeThreshold,
+                 g_modelParams.adaptiveHoneyThreshold);
+}
+
+float PredictionModel_GetEscapeThreshold(void) {
+    return g_modelParams.adaptiveEscapeThreshold;
+}
+
+float PredictionModel_GetHoneyThreshold(void) {
+    return g_modelParams.adaptiveHoneyThreshold;
 }
 
 // ==================== 特征提取 ====================
@@ -83,10 +204,8 @@ bool PredictionModel_ExtractFeatures(const SensorData_t *currentData,
     
     memset(features, 0, sizeof(ModelFeatures_t));
     
-    // 获取历史数据统计
     DataStats_t weightStats, vibrationStats, tempStats, humStats;
     
-    // 计算各指标的变化率
     if (DataStats_CalculateWeight(&weightStats)) {
         features->weightChangeRate = weightStats.trend;
     } else {
@@ -96,15 +215,12 @@ bool PredictionModel_ExtractFeatures(const SensorData_t *currentData,
     if (DataStats_CalculateVibration(&vibrationStats)) {
         features->vibrationTrend = vibrationStats.trend;
         features->vibrationStability = 1.0f / (vibrationStats.stdDev + 0.001f);
-        // 归一化稳定性
-        features->vibrationStability = ClampFloat(features->vibrationStability, 0.0f, 1.0f);
+        features->vibrationStability = Regression_Clamp(features->vibrationStability, 0.0f, 1.0f);
     }
     
-    // 温度和湿度
     features->avgTemperature = currentData->temperature;
     features->avgHumidity = currentData->humidity;
     
-    // 振动频率变化率 (基于历史数据)
     if (g_featureWindow.count > 0) {
         uint8_t latestIndex = (g_featureWindow.head - 1 + MODEL_HISTORY_WINDOW) % MODEL_HISTORY_WINDOW;
         float oldFreq = g_featureWindow.window[latestIndex].vibrationTrend;
@@ -117,6 +233,11 @@ bool PredictionModel_ExtractFeatures(const SensorData_t *currentData,
     } else {
         features->vibrationIncreaseRate = 1.0f;
     }
+    
+    features->spectralEntropy = 0.5f;
+    features->swarmBandRatio = 0.0f;
+    features->activityScore = 50.0f;
+    features->beeBandEnergy = 0.0f;
     
     features->timestamp = millis();
     
@@ -131,10 +252,36 @@ bool PredictionModel_ExtractFeatures(const SensorData_t *currentData,
     return true;
 }
 
+bool PredictionModel_ExtractFromFeatureVector(const FeatureVector_t *vec, 
+                                               ModelFeatures_t *features) {
+    if (vec == NULL || features == NULL) {
+        return false;
+    }
+    
+    memset(features, 0, sizeof(ModelFeatures_t));
+    
+    features->weightChangeRate = vec->weightChangeRate;
+    features->vibrationTrend = vec->vibrationFrequency;
+    features->avgTemperature = vec->avgTemperature;
+    features->avgHumidity = vec->avgHumidity;
+    
+    features->vibrationIncreaseRate = 1.0f;
+    features->vibrationStability = 1.0f - vec->spectralEntropy;
+    features->vibrationStability = Regression_Clamp(features->vibrationStability, 0.0f, 1.0f);
+    
+    features->spectralEntropy = vec->spectralEntropy;
+    features->swarmBandRatio = vec->swarmBandRatio;
+    features->activityScore = vec->activityScore;
+    features->beeBandEnergy = vec->beeBandEnergy;
+    
+    features->timestamp = vec->timestamp;
+    
+    return true;
+}
+
 bool PredictionModel_AddToWindow(const ModelFeatures_t *features) {
     if (features == NULL) return false;
     
-    // 添加到循环缓冲区
     memcpy(&g_featureWindow.window[g_featureWindow.head], features, sizeof(ModelFeatures_t));
     g_featureWindow.head = (g_featureWindow.head + 1) % MODEL_HISTORY_WINDOW;
     
@@ -154,9 +301,8 @@ bool PredictionModel_GetWindowStats(ModelFeatures_t *avgFeatures,
     memset(avgFeatures, 0, sizeof(ModelFeatures_t));
     memset(trendFeatures, 0, sizeof(ModelFeatures_t));
     
-    // 计算平均值
     float sumWeight = 0, sumVibTrend = 0, sumTemp = 0, sumHum = 0;
-    float sumVibInc = 0, sumVibStab = 0;
+    float sumVibInc = 0, sumVibStab = 0, sumEntropy = 0, sumSwarmRatio = 0;
     
     for (uint8_t i = 0; i < g_featureWindow.count; i++) {
         uint8_t index = (g_featureWindow.head - 1 - i + MODEL_HISTORY_WINDOW) % MODEL_HISTORY_WINDOW;
@@ -168,6 +314,8 @@ bool PredictionModel_GetWindowStats(ModelFeatures_t *avgFeatures,
         sumHum += f->avgHumidity;
         sumVibInc += f->vibrationIncreaseRate;
         sumVibStab += f->vibrationStability;
+        sumEntropy += f->spectralEntropy;
+        sumSwarmRatio += f->swarmBandRatio;
     }
     
     avgFeatures->weightChangeRate = sumWeight / g_featureWindow.count;
@@ -176,8 +324,9 @@ bool PredictionModel_GetWindowStats(ModelFeatures_t *avgFeatures,
     avgFeatures->avgHumidity = sumHum / g_featureWindow.count;
     avgFeatures->vibrationIncreaseRate = sumVibInc / g_featureWindow.count;
     avgFeatures->vibrationStability = sumVibStab / g_featureWindow.count;
+    avgFeatures->spectralEntropy = sumEntropy / g_featureWindow.count;
+    avgFeatures->swarmBandRatio = sumSwarmRatio / g_featureWindow.count;
     
-    // 计算趋势 (最新 - 最早)
     uint8_t firstIndex = (g_featureWindow.head - g_featureWindow.count + MODEL_HISTORY_WINDOW) % MODEL_HISTORY_WINDOW;
     uint8_t lastIndex = (g_featureWindow.head - 1 + MODEL_HISTORY_WINDOW) % MODEL_HISTORY_WINDOW;
     
@@ -188,6 +337,8 @@ bool PredictionModel_GetWindowStats(ModelFeatures_t *avgFeatures,
     trendFeatures->vibrationTrend = last->vibrationTrend - first->vibrationTrend;
     trendFeatures->vibrationIncreaseRate = last->vibrationIncreaseRate - first->vibrationIncreaseRate;
     trendFeatures->vibrationStability = last->vibrationStability - first->vibrationStability;
+    trendFeatures->spectralEntropy = last->spectralEntropy - first->spectralEntropy;
+    trendFeatures->swarmBandRatio = last->swarmBandRatio - first->swarmBandRatio;
     
     DEBUG_PRINTLN("--- Window Stats ---");
     DEBUG_PRINTF("Avg Weight Rate: %.4f, Trend: %.4f\n", 
@@ -200,101 +351,140 @@ bool PredictionModel_GetWindowStats(ModelFeatures_t *avgFeatures,
 
 // ==================== 逃逸预警算法 ====================
 
+float PredictionModel_CalculateEscapeProbabilityFromVector(const FeatureVector_t *vec) {
+    if (vec == NULL) return 0.0f;
+    
+    if (g_regressionModelsInitialized) {
+        float probability = Regression_PredictEscapeRisk(vec);
+        
+        DEBUG_PRINTF("Escape probability from regression: %.2f%%\n", probability * 100);
+        return probability;
+    }
+    
+    float probability = 0.0f;
+    float totalWeight = 0.0f;
+    
+    if (vec->weightChangeRate < -0.005f) {
+        float decreaseRatio = fabs(vec->weightChangeRate) / g_modelParams.escapeWeightThreshold;
+        float score = Regression_Clamp(decreaseRatio, 0.0f, 1.0f);
+        probability += score * 0.30f;
+        totalWeight += 0.30f;
+    }
+    
+    if (vec->swarmBandRatio > 0.3f) {
+        float ratioScore = vec->swarmBandRatio;
+        probability += ratioScore * 0.35f;
+        totalWeight += 0.35f;
+    }
+    
+    if (vec->spectralEntropy > 0.6f) {
+        float entropyScore = vec->spectralEntropy;
+        probability += entropyScore * 0.15f;
+        totalWeight += 0.15f;
+    }
+    
+    if (vec->activityScore > 80.0f) {
+        float activityScore = (vec->activityScore - 50.0f) / 50.0f;
+        activityScore = Regression_Clamp(activityScore, 0.0f, 1.0f);
+        probability += activityScore * 0.10f;
+        totalWeight += 0.10f;
+    }
+    
+    if (vec->avgTemperature < g_modelParams.escapeTemperatureMin ||
+        vec->avgTemperature > g_modelParams.escapeTemperatureMax) {
+        probability += 0.10f;
+        totalWeight += 0.10f;
+    }
+    
+    if (totalWeight > 0) {
+        probability /= totalWeight;
+    }
+    
+    probability = Regression_Clamp(probability, 0.0f, 1.0f);
+    
+    DEBUG_PRINTF("Escape probability (fallback): %.2f%%\n", probability * 100);
+    return probability;
+}
+
 float PredictionModel_CalculateEscapeProbability(const ModelFeatures_t *features,
                                                   const ModelFeatures_t *trend) {
     if (features == NULL) return 0.0f;
     
-    float probability = 0.0f;
-    float weight = 0.0f;
+    FeatureVector_t vec;
+    memset(&vec, 0, sizeof(FeatureVector_t));
     
-    // 1. 重量减少检测 (负的变化率表示重量减少)
-    float weightScore = 0.0f;
-    if (features->weightChangeRate < -0.01f) {  // 重量减少
-        float decreaseRatio = fabs(features->weightChangeRate) / g_modelParams.escapeWeightThreshold;
-        weightScore = ClampFloat(decreaseRatio, 0.0f, 1.0f);
-        weightScore *= 0.35f;  // 权重35%
-        weight += 0.35f;
+    vec.weightChangeRate = features->weightChangeRate;
+    vec.vibrationFrequency = features->vibrationTrend;
+    vec.avgTemperature = features->avgTemperature;
+    vec.avgHumidity = features->avgHumidity;
+    vec.spectralEntropy = features->spectralEntropy;
+    vec.swarmBandRatio = features->swarmBandRatio;
+    vec.activityScore = features->activityScore;
+    vec.beeBandEnergy = features->beeBandEnergy;
+    
+    return PredictionModel_CalculateEscapeProbabilityFromVector(&vec);
+}
+
+bool PredictionModel_DetectEscapePrecursors(const FeatureVector_t *vec) {
+    if (vec == NULL) return false;
+    
+    bool detected = false;
+    
+    if (vec->swarmBandRatio >= 0.5f) {
+        DEBUG_PRINTLN("Escape precursor: High swarm band ratio");
+        detected = true;
     }
     
-    // 2. 振动频率增加检测
-    float vibrationScore = 0.0f;
-    if (features->vibrationIncreaseRate > 1.1f) {
-        float increaseRatio = features->vibrationIncreaseRate / g_modelParams.escapeVibrationThreshold;
-        vibrationScore = ClampFloat(increaseRatio, 0.0f, 1.0f);
-        vibrationScore *= 0.40f;  // 权重40%
-        weight += 0.40f;
+    if (vec->weightChangeRate <= -0.01f) {
+        DEBUG_PRINTLN("Escape precursor: Rapid weight decrease");
+        detected = true;
     }
     
-    // 3. 温度异常检测
-    float tempScore = 0.0f;
-    if (features->avgTemperature < g_modelParams.escapeTemperatureMin ||
-        features->avgTemperature > g_modelParams.escapeTemperatureMax) {
-        tempScore = 0.15f;  // 权重15%
-        weight += 0.15f;
+    if (vec->spectralEntropy >= 0.7f) {
+        DEBUG_PRINTLN("Escape precursor: High spectral entropy (high vibration variability)");
+        detected = true;
     }
     
-    // 4. 振动稳定性降低 (逃逸前蜂群躁动)
-    float stabilityScore = 0.0f;
-    if (features->vibrationStability < 0.5f) {
-        stabilityScore = (1.0f - features->vibrationStability) * 0.10f;  // 权重10%
-        weight += 0.10f;
+    if (vec->activityScore >= 85.0f) {
+        DEBUG_PRINTLN("Escape precursor: Extreme activity level");
+        detected = true;
     }
     
-    // 综合概率
-    if (weight > 0) {
-        probability = (weightScore + vibrationScore + tempScore + stabilityScore) / weight;
+    if (vec->swarmRiskScore >= 70.0f) {
+        DEBUG_PRINTLN("Escape precursor: High FFT swarm risk score");
+        detected = true;
     }
     
-    // 趋势分析增强
-    if (trend != NULL) {
-        // 如果振动趋势上升，增加概率
-        if (trend->vibrationTrend > 0) {
-            probability *= 1.2f;
-        }
-        // 如果重量趋势下降，增加概率
-        if (trend->weightChangeRate < 0) {
-            probability *= 1.15f;
-        }
-    }
-    
-    probability = ClampFloat(probability, 0.0f, 1.0f);
-    
-    DEBUG_PRINTF("Escape Probability Calculation:\n");
-    DEBUG_PRINTF("  Weight Score: %.2f, Vibration Score: %.2f\n", weightScore, vibrationScore);
-    DEBUG_PRINTF("  Temp Score: %.2f, Stability Score: %.2f\n", tempScore, stabilityScore);
-    DEBUG_PRINTF("  Total Probability: %.2f\n", probability);
-    
-    return probability;
+    return detected;
 }
 
 uint8_t PredictionModel_CalculateHoursToEscape(float probability,
                                                const ModelFeatures_t *trend) {
     if (probability < 0.3f) {
-        return 99;  // 低风险
+        return 99;
     }
     
-    // 基于概率估算时间
     uint8_t hours = 0;
     
-    // 概率越高，预计逃逸时间越近
     if (probability >= 0.9f) {
-        hours = 6;   // 6小时内
-    } else if (probability >= 0.7f) {
-        hours = 12;  // 12小时内
-    } else if (probability >= 0.5f) {
-        hours = 18;  // 18小时内
+        hours = 6;
+    } else if (probability >= 0.75f) {
+        hours = 12;
+    } else if (probability >= 0.6f) {
+        hours = 18;
     } else {
-        hours = 24;  // 24小时内
+        hours = 24;
     }
     
-    // 根据趋势调整
     if (trend != NULL) {
-        if (trend->vibrationIncreaseRate > 0.5f) {
-            hours = (uint8_t)(hours * 0.7f);  // 趋势恶化，缩短时间
+        if (trend->swarmBandRatio > 0.1f) {
+            hours = (uint8_t)(hours * 0.7f);
+        }
+        if (trend->weightChangeRate < -0.005f) {
+            hours = (uint8_t)(hours * 0.8f);
         }
     }
     
-    // 限制在24小时内
     if (hours > ESCAPE_PREDICTION_HOURS) {
         hours = ESCAPE_PREDICTION_HOURS;
     }
@@ -304,144 +494,104 @@ uint8_t PredictionModel_CalculateHoursToEscape(float probability,
     return hours;
 }
 
-bool PredictionModel_DetectEscapePrecursors(const ModelFeatures_t *features,
-                                             const ModelFeatures_t *trend) {
-    if (features == NULL) return false;
-    
-    bool detected = false;
-    
-    // 检查前兆特征
-    // 1. 振动频率突然增加
-    if (features->vibrationIncreaseRate >= g_modelParams.escapeVibrationThreshold * 0.8f) {
-        DEBUG_PRINTLN("Escape precursor: High vibration increase rate");
-        detected = true;
-    }
-    
-    // 2. 重量快速减少
-    if (features->weightChangeRate <= -g_modelParams.escapeWeightThreshold * 0.8f) {
-        DEBUG_PRINTLN("Escape precursor: Rapid weight decrease");
-        detected = true;
-    }
-    
-    // 3. 振动稳定性下降
-    if (features->vibrationStability < 0.4f) {
-        DEBUG_PRINTLN("Escape precursor: Low vibration stability");
-        detected = true;
-    }
-    
-    // 4. 趋势分析
-    if (trend != NULL) {
-        if (trend->vibrationTrend > 10.0f) {
-            DEBUG_PRINTLN("Escape precursor: Rising vibration trend");
-            detected = true;
-        }
-        if (trend->weightChangeRate < -0.1f) {
-            DEBUG_PRINTLN("Escape precursor: Falling weight trend");
-            detected = true;
-        }
-    }
-    
-    return detected;
-}
-
 // ==================== 产蜜期预测算法 ====================
+
+float PredictionModel_CalculateHoneyProbabilityFromVector(const FeatureVector_t *vec) {
+    if (vec == NULL) return 0.0f;
+    
+    if (g_regressionModelsInitialized) {
+        float probability = Regression_PredictHoneyProbability(vec);
+        
+        DEBUG_PRINTF("Honey probability from regression: %.2f%%\n", probability * 100);
+        return probability;
+    }
+    
+    float probability = 0.0f;
+    float totalWeight = 0.0f;
+    
+    if (vec->weightChangeRate > 0.001f) {
+        float gainRatio = vec->weightChangeRate / g_modelParams.honeyWeightGainRate;
+        gainRatio = Regression_Clamp(gainRatio, 0.0f, 1.0f);
+        probability += gainRatio * 0.35f;
+        totalWeight += 0.35f;
+    }
+    
+    if (vec->spectralEntropy < 0.5f) {
+        float stability = 1.0f - vec->spectralEntropy;
+        probability += stability * 0.25f;
+        totalWeight += 0.25f;
+    }
+    
+    float tempDiff = fabs(vec->avgTemperature - g_modelParams.honeyTemperatureOptimal);
+    if (tempDiff < 8.0f) {
+        float tempScore = 1.0f - tempDiff / 10.0f;
+        tempScore = Regression_Clamp(tempScore, 0.0f, 1.0f);
+        probability += tempScore * 0.15f;
+        totalWeight += 0.15f;
+    }
+    
+    if (vec->avgHumidity >= 50.0f && vec->avgHumidity <= 85.0f) {
+        probability += 0.10f;
+        totalWeight += 0.10f;
+    }
+    
+    if (vec->beeBandEnergy > 0.1f) {
+        float energyScore = log10(vec->beeBandEnergy + 1.0f) / 5.0f;
+        energyScore = Regression_Clamp(energyScore, 0.0f, 1.0f);
+        probability += energyScore * 0.10f;
+        totalWeight += 0.10f;
+    }
+    
+    if (vec->activityScore >= 30.0f && vec->activityScore <= 70.0f) {
+        probability += 0.05f;
+        totalWeight += 0.05f;
+    }
+    
+    if (totalWeight > 0) {
+        probability /= totalWeight;
+    }
+    
+    probability = Regression_Clamp(probability, 0.0f, 1.0f);
+    
+    DEBUG_PRINTF("Honey probability (fallback): %.2f%%\n", probability * 100);
+    return probability;
+}
 
 float PredictionModel_CalculateHoneyProbability(const ModelFeatures_t *features,
                                                  const ModelFeatures_t *trend) {
     if (features == NULL) return 0.0f;
     
-    float probability = 0.0f;
-    float weight = 0.0f;
+    FeatureVector_t vec;
+    memset(&vec, 0, sizeof(FeatureVector_t));
     
-    // 1. 重量增加检测
-    float weightScore = 0.0f;
-    if (features->weightChangeRate > 0.001f) {  // 重量增加
-        float gainRatio = features->weightChangeRate / g_modelParams.honeyWeightGainRate;
-        weightScore = ClampFloat(gainRatio, 0.0f, 1.0f);
-        weightScore *= 0.40f;  // 权重40%
-        weight += 0.40f;
-    }
+    vec.weightChangeRate = features->weightChangeRate;
+    vec.vibrationFrequency = features->vibrationTrend;
+    vec.avgTemperature = features->avgTemperature;
+    vec.avgHumidity = features->avgHumidity;
+    vec.spectralEntropy = features->spectralEntropy;
+    vec.swarmBandRatio = features->swarmBandRatio;
+    vec.activityScore = features->activityScore;
+    vec.beeBandEnergy = features->beeBandEnergy;
     
-    // 2. 振动稳定性检测 (产蜜期蜂群稳定)
-    float stabilityScore = 0.0f;
-    if (features->vibrationStability >= g_modelParams.honeyVibrationStability) {
-        stabilityScore = features->vibrationStability * 0.25f;  // 权重25%
-        weight += 0.25f;
-    }
-    
-    // 3. 温度适宜检测
-    float tempScore = 0.0f;
-    float tempDiff = fabs(features->avgTemperature - g_modelParams.honeyTemperatureOptimal);
-    if (tempDiff < 5.0f) {
-        tempScore = (1.0f - tempDiff / 10.0f) * 0.20f;  // 权重20%
-        weight += 0.20f;
-    }
-    
-    // 4. 湿度适宜检测 (60-80%适宜)
-    float humScore = 0.0f;
-    if (features->avgHumidity >= 50.0f && features->avgHumidity <= 90.0f) {
-        humScore = 0.15f;  // 权重15%
-        weight += 0.15f;
-    }
-    
-    // 综合概率
-    if (weight > 0) {
-        probability = (weightScore + stabilityScore + tempScore + humScore) / weight;
-    }
-    
-    probability = ClampFloat(probability, 0.0f, 1.0f);
-    
-    DEBUG_PRINTF("Honey Production Probability:\n");
-    DEBUG_PRINTF("  Weight Score: %.2f, Stability Score: %.2f\n", weightScore, stabilityScore);
-    DEBUG_PRINTF("  Temp Score: %.2f, Hum Score: %.2f\n", tempScore, humScore);
-    DEBUG_PRINTF("  Total Probability: %.2f\n", probability);
-    
-    return probability;
+    return PredictionModel_CalculateHoneyProbabilityFromVector(&vec);
 }
 
-float PredictionModel_CalculateProductionRate(const ModelFeatures_t *features) {
-    if (features == NULL) return 0.0f;
-    
-    // 基于重量变化率估算产蜜速率
-    float rate = features->weightChangeRate;
-    
-    // 如果重量减少，产蜜速率为0
-    if (rate < 0) {
-        return 0.0f;
-    }
-    
-    // 乘以温度和湿度因子
-    float tempFactor = PredictionModel_GetTemperatureWeight(features->avgTemperature);
-    float humFactor = PredictionModel_GetHumidityWeight(features->avgHumidity);
-    
-    rate = rate * tempFactor * humFactor;
-    
-    DEBUG_PRINTF("Honey Production Rate: %.4f kg/day\n", rate * 24.0f);
-    
-    return rate;  // kg/hour
-}
-
-bool PredictionModel_DetectHoneyConditions(const ModelFeatures_t *features,
-                                            const ModelFeatures_t *trend) {
-    if (features == NULL) return false;
+bool PredictionModel_DetectHoneyConditions(const FeatureVector_t *vec) {
+    if (vec == NULL) return false;
     
     bool conditionsGood = true;
     
-    // 检查产蜜条件
-    // 1. 重量必须增加
-    if (features->weightChangeRate <= 0) {
+    if (vec->weightChangeRate <= 0) {
         DEBUG_PRINTLN("Honey condition failed: No weight gain");
         conditionsGood = false;
     }
     
-    // 2. 振动必须稳定
-    if (features->vibrationStability < 0.5f) {
+    if (vec->spectralEntropy > 0.6f) {
         DEBUG_PRINTLN("Honey condition failed: Low vibration stability");
         conditionsGood = false;
     }
     
-    // 3. 温度必须在适宜范围内
-    if (features->avgTemperature < 15.0f || features->avgTemperature > 35.0f) {
+    if (vec->avgTemperature < 15.0f || vec->avgTemperature > 35.0f) {
         DEBUG_PRINTLN("Honey condition failed: Temperature out of range");
         conditionsGood = false;
     }
@@ -453,117 +603,167 @@ bool PredictionModel_DetectHoneyConditions(const ModelFeatures_t *features,
     return conditionsGood;
 }
 
+float PredictionModel_CalculateProductionRate(const FeatureVector_t *vec) {
+    if (vec == NULL) return 0.0f;
+    
+    float rate = vec->weightChangeRate;
+    
+    if (rate < 0) {
+        return 0.0f;
+    }
+    
+    float tempFactor = PredictionModel_GetTemperatureWeight(vec->avgTemperature);
+    float humFactor = PredictionModel_GetHumidityWeight(vec->avgHumidity);
+    
+    rate = rate * tempFactor * humFactor;
+    
+    DEBUG_PRINTF("Honey Production Rate: %.4f kg/day\n", rate * 24.0f);
+    
+    return rate;
+}
+
 // ==================== 完整预测 ====================
 
 bool PredictionModel_PredictEscape(FullPrediction_t *prediction) {
     if (prediction == NULL) return false;
+    
+    if (Storage_GetEntryCount() > 0) {
+        FeatureVector_t latestVec;
+        if (Storage_GetLatest(&latestVec)) {
+            prediction->result.escapeProbability = 
+                PredictionModel_CalculateEscapeProbabilityFromVector(&latestVec);
+            
+            prediction->result.hoursToEscape = 
+                PredictionModel_CalculateHoursToEscape(prediction->result.escapeProbability, NULL);
+            
+            prediction->result.escapeRisk = 
+                (prediction->result.escapeProbability >= g_modelParams.adaptiveEscapeThreshold) ||
+                PredictionModel_DetectEscapePrecursors(&latestVec);
+            
+            prediction->confidence = PredictionModel_CalculateConfidenceFromVector(
+                prediction->result.escapeProbability, &latestVec);
+            
+            memcpy(&prediction->features, &latestVec, sizeof(FeatureVector_t));
+            prediction->predictionTime = millis();
+            
+            if (prediction->result.escapeRisk) {
+                snprintf(prediction->details, sizeof(prediction->details),
+                         "Escape risk detected! Probability: %.1f%%, Estimated: %d hours",
+                         prediction->result.escapeProbability * 100,
+                         prediction->result.hoursToEscape);
+            } else {
+                snprintf(prediction->details, sizeof(prediction->details),
+                         "No escape risk. Probability: %.1f%%",
+                         prediction->result.escapeProbability * 100);
+            }
+            
+            DEBUG_PRINTLN("=== Escape Prediction (Online Regression) ===");
+            DEBUG_PRINTF("Risk: %s, Probability: %.1f%%\n",
+                         prediction->result.escapeRisk ? "YES" : "NO",
+                         prediction->result.escapeProbability * 100);
+            DEBUG_PRINTF("Hours to escape: %d, Confidence: %d%%\n",
+                         prediction->result.hoursToEscape, prediction->confidence);
+            
+            return true;
+        }
+    }
+    
     if (g_featureWindow.count < 3) {
         DEBUG_PRINTLN("Not enough data for escape prediction");
         return false;
     }
     
     ModelFeatures_t avgFeatures, trendFeatures;
-    
-    // 获取窗口统计
     if (!PredictionModel_GetWindowStats(&avgFeatures, &trendFeatures)) {
         return false;
     }
     
-    // 计算逃逸概率
     prediction->result.escapeProbability = 
         PredictionModel_CalculateEscapeProbability(&avgFeatures, &trendFeatures);
     
-    // 估算时间
     prediction->result.hoursToEscape = 
         PredictionModel_CalculateHoursToEscape(prediction->result.escapeProbability, &trendFeatures);
     
-    // 判断是否有风险
     prediction->result.escapeRisk = 
-        (prediction->result.escapeProbability >= ESCAPE_PREDICTION_THRESHOLD) ||
-        PredictionModel_DetectEscapePrecursors(&avgFeatures, &trendFeatures);
+        (prediction->result.escapeProbability >= g_modelParams.adaptiveEscapeThreshold);
     
-    // 复制特征
     memcpy(&prediction->features, &avgFeatures, sizeof(ModelFeatures_t));
-    
-    // 计算置信度
     prediction->confidence = PredictionModel_CalculateConfidence(
         prediction->result.escapeProbability, &avgFeatures);
     
     prediction->predictionTime = millis();
-    
-    // 生成详情
-    if (prediction->result.escapeRisk) {
-        snprintf(prediction->details, sizeof(prediction->details),
-                 "Escape risk detected! Probability: %.1f%%, Estimated: %d hours",
-                 prediction->result.escapeProbability * 100,
-                 prediction->result.hoursToEscape);
-    } else {
-        snprintf(prediction->details, sizeof(prediction->details),
-                 "No escape risk. Probability: %.1f%%",
-                 prediction->result.escapeProbability * 100);
-    }
-    
-    DEBUG_PRINTLN("=== Escape Prediction ===");
-    DEBUG_PRINTF("Risk: %s, Probability: %.1f%%\n",
-                 prediction->result.escapeRisk ? "YES" : "NO",
-                 prediction->result.escapeProbability * 100);
-    DEBUG_PRINTF("Hours to escape: %d, Confidence: %d%%\n",
-                 prediction->result.hoursToEscape, prediction->confidence);
     
     return true;
 }
 
 bool PredictionModel_PredictHoneyProduction(FullPrediction_t *prediction) {
     if (prediction == NULL) return false;
+    
+    if (Storage_GetEntryCount() > 0) {
+        FeatureVector_t latestVec;
+        if (Storage_GetLatest(&latestVec)) {
+            prediction->result.honeyProduction = 
+                PredictionModel_CalculateHoneyProbabilityFromVector(&latestVec);
+            
+            bool conditionsGood = PredictionModel_DetectHoneyConditions(&latestVec);
+            bool isActive = (prediction->result.honeyProduction >= g_modelParams.adaptiveHoneyThreshold) && 
+                            conditionsGood;
+            
+            prediction->result.honeyProductionRate = 
+                PredictionModel_CalculateProductionRate(&latestVec);
+            
+            prediction->confidence = (uint8_t)(prediction->result.honeyProduction * 100);
+            
+            memcpy(&prediction->features, &latestVec, sizeof(FeatureVector_t));
+            prediction->predictionTime = millis();
+            
+            if (isActive) {
+                snprintf(prediction->details, sizeof(prediction->details),
+                         "Honey production active! Rate: %.3f kg/day",
+                         prediction->result.honeyProductionRate * 24.0f);
+            } else {
+                snprintf(prediction->details, sizeof(prediction->details),
+                         "No honey production. Probability: %.1f%%",
+                         prediction->result.honeyProduction * 100);
+            }
+            
+            DEBUG_PRINTLN("=== Honey Production Prediction (Online Regression) ===");
+            DEBUG_PRINTF("Probability: %.1f%%, Rate: %.3f kg/day\n",
+                         prediction->result.honeyProduction * 100,
+                         prediction->result.honeyProductionRate * 24.0f);
+            DEBUG_PRINTF("Active: %s, Confidence: %d%%\n",
+                         isActive ? "YES" : "NO", prediction->confidence);
+            
+            return true;
+        }
+    }
+    
     if (g_featureWindow.count < 3) {
         DEBUG_PRINTLN("Not enough data for honey prediction");
         return false;
     }
     
     ModelFeatures_t avgFeatures, trendFeatures;
-    
-    // 获取窗口统计
     if (!PredictionModel_GetWindowStats(&avgFeatures, &trendFeatures)) {
         return false;
     }
     
-    // 计算产蜜概率
     prediction->result.honeyProduction = 
         PredictionModel_CalculateHoneyProbability(&avgFeatures, &trendFeatures);
     
-    // 判断是否处于产蜜期
-    prediction->result.honeyProduction = 
-        (prediction->result.honeyProduction >= HONEY_PRODUCTION_THRESHOLD) &&
-        PredictionModel_DetectHoneyConditions(&avgFeatures, &trendFeatures);
+    FeatureVector_t tempVec;
+    memset(&tempVec, 0, sizeof(FeatureVector_t));
+    tempVec.weightChangeRate = avgFeatures.weightChangeRate;
+    tempVec.avgTemperature = avgFeatures.avgTemperature;
     
-    // 计算产蜜速率
     prediction->result.honeyProductionRate = 
-        PredictionModel_CalculateProductionRate(&avgFeatures);
+        PredictionModel_CalculateProductionRate(&tempVec);
     
-    // 复制特征
     memcpy(&prediction->features, &avgFeatures, sizeof(ModelFeatures_t));
-    
-    // 计算置信度
     prediction->confidence = PredictionModel_CalculateConfidence(
         prediction->result.honeyProduction ? 0.8f : 0.2f, &avgFeatures);
     
     prediction->predictionTime = millis();
-    
-    // 生成详情
-    if (prediction->result.honeyProduction) {
-        snprintf(prediction->details, sizeof(prediction->details),
-                 "Honey production active! Rate: %.3f kg/day",
-                 prediction->result.honeyProductionRate * 24.0f);
-    } else {
-        snprintf(prediction->details, sizeof(prediction->details),
-                 "No honey production. Conditions not optimal");
-    }
-    
-    DEBUG_PRINTLN("=== Honey Production Prediction ===");
-    DEBUG_PRINTF("Active: %s, Rate: %.3f kg/day\n",
-                 prediction->result.honeyProduction ? "YES" : "NO",
-                 prediction->result.honeyProductionRate * 24.0f);
-    DEBUG_PRINTF("Confidence: %d%%\n", prediction->confidence);
     
     return true;
 }
@@ -573,15 +773,12 @@ bool PredictionModel_RunFullPrediction(FullPrediction_t *prediction) {
     
     memset(prediction, 0, sizeof(FullPrediction_t));
     
-    // 运行逃逸预警
     FullPrediction_t escapePred;
     bool escapeSuccess = PredictionModel_PredictEscape(&escapePred);
     
-    // 运行产蜜期预测
     FullPrediction_t honeyPred;
     bool honeySuccess = PredictionModel_PredictHoneyProduction(&honeyPred);
     
-    // 合并结果
     if (escapeSuccess) {
         prediction->result.escapeRisk = escapePred.result.escapeRisk;
         prediction->result.escapeProbability = escapePred.result.escapeProbability;
@@ -607,23 +804,21 @@ bool PredictionModel_RunFullPrediction(FullPrediction_t *prediction) {
 // ==================== 辅助函数 ====================
 
 void PredictionModel_AdjustThresholds(float temperature, float humidity) {
-    // 根据环境温度调整阈值
     float tempFactor = PredictionModel_GetTemperatureWeight(temperature);
     float humFactor = PredictionModel_GetHumidityWeight(humidity);
     
-    // 温度不适宜时，降低逃逸预警阈值（更敏感）
     if (tempFactor < 0.7f) {
-        g_modelParams.escapeVibrationThreshold *= 0.9f;
+        g_modelParams.escapeVibrationThreshold *= 0.95f;
     }
     
-    // 湿度不适宜时，降低产蜜预测阈值
     if (humFactor < 0.7f) {
-        g_modelParams.honeyVibrationStability *= 0.9f;
+        g_modelParams.honeyVibrationStability *= 0.95f;
     }
+    
+    Regression_DecayThresholds();
 }
 
 float PredictionModel_GetTemperatureWeight(float temperature) {
-    // 温度权重函数 - 20-30C最佳
     if (temperature < 10.0f || temperature > 40.0f) {
         return 0.3f;
     } else if (temperature < 15.0f || temperature > 35.0f) {
@@ -636,7 +831,6 @@ float PredictionModel_GetTemperatureWeight(float temperature) {
 }
 
 float PredictionModel_GetHumidityWeight(float humidity) {
-    // 湿度权重函数 - 50-80%最佳
     if (humidity < 30.0f || humidity > 95.0f) {
         return 0.3f;
     } else if (humidity < 40.0f || humidity > 90.0f) {
@@ -654,22 +848,50 @@ uint8_t PredictionModel_CalculateConfidence(float probability,
     
     float confidence = 50.0f;
     
-    // 基于概率
-    confidence += (probability - 0.5f) * 30.0f;
+    confidence += (fabs(probability - 0.5f)) * 60.0f;
     
-    // 基于数据量
-    if (g_featureWindow.count >= MODEL_HISTORY_WINDOW) {
+    if (Storage_GetEntryCount() >= 10) {
         confidence += 15.0f;
-    } else if (g_featureWindow.count >= 6) {
+    } else if (Storage_GetEntryCount() >= 5) {
         confidence += 10.0f;
     }
     
-    // 基于温度和湿度适宜度
+    if (g_regressionModelsInitialized && 
+        g_modelManager.escapeModel.linear.trainingSamples >= TRAINING_MIN_SAMPLES) {
+        confidence += 10.0f;
+    }
+    
     confidence *= PredictionModel_GetTemperatureWeight(features->avgTemperature);
     confidence *= PredictionModel_GetHumidityWeight(features->avgHumidity);
     
-    // 限制在0-100
-    confidence = ClampFloat(confidence, 0.0f, 100.0f);
+    confidence = Regression_Clamp(confidence, 0.0f, 100.0f);
+    
+    return (uint8_t)confidence;
+}
+
+uint8_t PredictionModel_CalculateConfidenceFromVector(float probability,
+                                                       const FeatureVector_t *vec) {
+    if (vec == NULL) return 50;
+    
+    float confidence = 50.0f;
+    
+    confidence += (fabs(probability - 0.5f)) * 60.0f;
+    
+    if (Storage_GetEntryCount() >= 10) {
+        confidence += 15.0f;
+    } else if (Storage_GetEntryCount() >= 5) {
+        confidence += 10.0f;
+    }
+    
+    if (g_regressionModelsInitialized && 
+        g_modelManager.escapeModel.linear.trainingSamples >= TRAINING_MIN_SAMPLES) {
+        confidence += 10.0f;
+    }
+    
+    confidence *= PredictionModel_GetTemperatureWeight(vec->avgTemperature);
+    confidence *= PredictionModel_GetHumidityWeight(vec->avgHumidity);
+    
+    confidence = Regression_Clamp(confidence, 0.0f, 100.0f);
     
     return (uint8_t)confidence;
 }
@@ -690,6 +912,29 @@ uint32_t PredictionModel_GetFeatureCount(void) {
 
 uint8_t PredictionModel_GetWindowSize(void) {
     return MODEL_HISTORY_WINDOW;
+}
+
+void PredictionModel_PrintModelStats(void) {
+    DEBUG_PRINTLN("\n========================================");
+    DEBUG_PRINTLN("      Prediction Model Statistics");
+    DEBUG_PRINTLN("========================================");
+    
+    DEBUG_PRINTF("Model Version: %s\n", MODEL_VERSION);
+    DEBUG_PRINTF("Training Samples: %lu\n", g_modelParams.trainingSampleCount);
+    DEBUG_PRINTF("Feature Window Count: %d\n", g_featureWindow.count);
+    DEBUG_PRINTF("Persistent Storage Entries: %d\n", Storage_GetEntryCount());
+    
+    DEBUG_PRINTF("\nAdaptive Thresholds:\n");
+    DEBUG_PRINTF("  Escape: %.3f\n", g_modelParams.adaptiveEscapeThreshold);
+    DEBUG_PRINTF("  Honey Production: %.3f\n", g_modelParams.adaptiveHoneyThreshold);
+    
+    if (g_regressionModelsInitialized) {
+        Regression_DumpAllStats();
+    } else {
+        DEBUG_PRINTLN("\nRegression models not yet initialized");
+    }
+    
+    DEBUG_PRINTLN("========================================\n");
 }
 
 // ==================== 参数管理 ====================
@@ -714,9 +959,8 @@ void PredictionModel_GetParams(ModelParameters_t *params) {
 bool PredictionModel_ShouldAlert(const FullPrediction_t *prediction) {
     if (prediction == NULL) return false;
     
-    // 逃逸风险高时需要预警
     if (prediction->result.escapeRisk && 
-        prediction->result.escapeProbability >= ESCAPE_PREDICTION_THRESHOLD) {
+        prediction->result.escapeProbability >= g_modelParams.adaptiveEscapeThreshold) {
         return true;
     }
     
@@ -750,8 +994,38 @@ const char* PredictionModel_GetStatusString(const PredictionResult_t *result) {
              result->escapeRisk ? "RISK" : "OK",
              result->escapeProbability * 100,
              result->hoursToEscape,
-             result->honeyProduction ? "ACTIVE" : "INACTIVE",
+             result->honeyProduction > 0.5f ? "ACTIVE" : "INACTIVE",
              result->honeyProductionRate * 24.0f);
     
     return statusStr;
+}
+
+// ==================== 特征向量转换 ====================
+
+void PredictionModel_ConvertToFeatureVector(const ModelFeatures_t *features,
+                                              const SensorData_t *sensorData,
+                                              FeatureVector_t *outVector) {
+    if (features == NULL || outVector == NULL) return;
+    
+    memset(outVector, 0, sizeof(FeatureVector_t));
+    
+    outVector->weightChangeRate = features->weightChangeRate;
+    outVector->vibrationFrequency = features->vibrationTrend;
+    outVector->avgTemperature = features->avgTemperature;
+    outVector->avgHumidity = features->avgHumidity;
+    
+    outVector->spectralEntropy = features->spectralEntropy;
+    outVector->swarmBandRatio = features->swarmBandRatio;
+    outVector->activityScore = features->activityScore;
+    outVector->beeBandEnergy = features->beeBandEnergy;
+    
+    if (sensorData != NULL) {
+        outVector->weightTotal = sensorData->weight;
+        outVector->batteryVoltage = sensorData->batteryVoltage;
+        outVector->solarVoltage = sensorData->solarVoltage;
+        outVector->wakeupReason = sensorData->wakeupReason;
+    }
+    
+    outVector->timestamp = features->timestamp;
+    outVector->sampleCount = 1;
 }
