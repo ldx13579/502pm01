@@ -10,8 +10,14 @@
 MIC_FFT_Buffer_t g_micFFTBuffer;
 MIC_FFT_Result_t g_micFFTResult;
 SwarmDetection_t g_swarmDetection;
-MIC_EnergyHistory_t g_micEnergyHistory[MIC_ENERGY_HISTORY_SIZE];
-uint8_t g_micEnergyHistoryIndex = 0;
+
+AudioEnergySegment_t g_audioEnergyHistory[AUDIO_ENERGY_HISTORY_SIZE];
+uint8_t g_audioEnergyHistoryIndex = 0;
+uint8_t g_audioEnergyHistoryCount = 0;
+
+ExtendedAudioHistory_t g_extendedAudioHistory[EXTENDED_AUDIO_HISTORY_SIZE];
+uint8_t g_extendedAudioIndex = 0;
+uint8_t g_extendedAudioCount = 0;
 
 static bool g_micInitialized = false;
 static volatile bool g_isSampling = false;
@@ -473,7 +479,10 @@ void SwarmDetection_Init(void) {
     g_swarmDetection.alertLevel = 0;
     g_swarmDetection.lastUpdateTime = 0;
     
-    DEBUG_PRINTLN("Swarm detection initialized");
+    AudioEnergyHistory_Init();
+    ExtendedAudioHistory_Init();
+    
+    DEBUG_PRINTLN("Swarm detection initialized with extended audio history");
 }
 
 void SwarmDetection_Reset(void) {
@@ -486,83 +495,97 @@ bool SwarmDetection_Update(float currentEnergy, bool vibrationAbnormal) {
     g_swarmDetection.vibrationAbnormal = vibrationAbnormal;
     g_swarmDetection.lastUpdateTime = millis();
     
+    AudioEnergyHistory_Add(currentEnergy);
+    ExtendedAudioHistory_Add(currentEnergy);
+    
     if (g_swarmDetection.baselineEnergy == 0.0f) {
-        g_swarmDetection.baselineEnergy = currentEnergy;
-        MicEnergyHistory_Add(currentEnergy);
-        DEBUG_PRINTF("Swarm detection baseline set: %.4f\n", currentEnergy);
+        g_swarmDetection.baselineEnergy = AudioEnergyHistory_GetBaseline();
+        if (g_swarmDetection.baselineEnergy > 0) {
+            DEBUG_PRINTF("Swarm detection baseline set: %.4f\n", g_swarmDetection.baselineEnergy);
+        }
         return false;
     }
     
-    float baseline = MicEnergyHistory_GetBaseline();
+    float baseline = AudioEnergyHistory_GetBaseline();
     if (baseline > 0) {
         g_swarmDetection.baselineEnergy = baseline;
     }
     
     if (g_swarmDetection.baselineEnergy > 0) {
-        g_swarmDetection.energyDropPercent = 
-            (g_swarmDetection.baselineEnergy - currentEnergy) / g_swarmDetection.baselineEnergy;
+        g_swarmDetection.energyDropPercent = ExtendedAudioHistory_GetDropPercent();
     }
     
-    MicEnergyHistory_Add(currentEnergy);
+    bool isContinuousDrop = ExtendedAudioHistory_CheckContinuousDrop(
+        AUDIO_MIN_DROP_CONSECUTIVE, SWARM_ENERGY_DROP_THRESHOLD);
     
-    bool isDropping = (g_swarmDetection.energyDropPercent >= SWARM_ENERGY_DROP_THRESHOLD);
+    uint16_t maxConsecutiveDrop = ExtendedAudioHistory_GetMaxConsecutiveDrop(SWARM_ENERGY_DROP_THRESHOLD);
     
-    switch (g_swarmDetection.state) {
-        case SWARM_STATE_NORMAL:
-            if (isDropping) {
-                g_swarmDetection.state = SWARM_STATE_ENERGY_DROPPING;
+    if (isContinuousDrop) {
+        if (g_swarmDetection.dropStartTime == 0) {
+            g_swarmDetection.dropStartTime = millis();
+        }
+        g_swarmDetection.dropDuration = ExtendedAudioHistory_GetTotalDropDuration();
+        
+        DEBUG_PRINTF("Continuous drop detected: %u consecutive segments, duration: %ums\n",
+                     maxConsecutiveDrop, g_swarmDetection.dropDuration);
+    }
+    
+    if (g_swarmDetection.energyDropPercent >= SWARM_ENERGY_DROP_THRESHOLD) {
+        if (g_swarmDetection.state == SWARM_STATE_NORMAL) {
+            g_swarmDetection.state = SWARM_STATE_ENERGY_DROPPING;
+            if (g_swarmDetection.dropStartTime == 0) {
                 g_swarmDetection.dropStartTime = millis();
-                DEBUG_PRINTF("Swarm energy dropping detected: %.1f%%\n", 
-                             g_swarmDetection.energyDropPercent * 100);
             }
-            break;
-            
-        case SWARM_STATE_ENERGY_DROPPING:
-            if (isDropping) {
-                g_swarmDetection.dropDuration = millis() - g_swarmDetection.dropStartTime;
+            DEBUG_PRINTF("Swarm energy dropping detected: %.1f%%\n", 
+                         g_swarmDetection.energyDropPercent * 100);
+        }
+    } else {
+        if (g_swarmDetection.state == SWARM_STATE_ENERGY_DROPPING) {
+            g_swarmDetection.state = SWARM_STATE_NORMAL;
+            g_swarmDetection.dropStartTime = 0;
+            g_swarmDetection.dropDuration = 0;
+            DEBUG_PRINTLN("Swarm energy recovered, returning to normal");
+        }
+    }
+    
+    if (isContinuousDrop && g_swarmDetection.energyDropPercent >= SWARM_ENERGY_DROP_THRESHOLD) {
+        switch (g_swarmDetection.state) {
+            case SWARM_STATE_NORMAL:
+                g_swarmDetection.state = SWARM_STATE_ENERGY_DROPPING;
+                break;
                 
+            case SWARM_STATE_ENERGY_DROPPING:
                 if (g_swarmDetection.dropDuration >= SWARM_DROP_DURATION_MIN) {
                     if (vibrationAbnormal) {
                         g_swarmDetection.state = SWARM_STATE_SWARM_IMMINENT;
                         g_swarmDetection.alertLevel = 2;
-                        DEBUG_PRINTLN("WARNING: Swarm imminent! Energy drop + vibration abnormal");
+                        DEBUG_PRINTLN("WARNING: Swarm imminent! Continuous drop + vibration abnormal");
                     } else {
                         g_swarmDetection.state = SWARM_STATE_PRE_SWARM;
                         g_swarmDetection.alertLevel = 1;
-                        DEBUG_PRINTLN("Pre-swarm state detected (energy drop sustained)");
+                        DEBUG_PRINTLN("Pre-swarm state detected (continuous drop sustained)");
                     }
                 }
-            } else {
-                g_swarmDetection.state = SWARM_STATE_NORMAL;
-                g_swarmDetection.dropStartTime = 0;
-                g_swarmDetection.dropDuration = 0;
-                g_swarmDetection.alertLevel = 0;
-                DEBUG_PRINTLN("Swarm energy recovered, returning to normal");
-            }
-            break;
-            
-        case SWARM_STATE_PRE_SWARM:
-            if (vibrationAbnormal) {
-                g_swarmDetection.state = SWARM_STATE_SWARM_IMMINENT;
-                g_swarmDetection.alertLevel = 2;
-                DEBUG_PRINTLN("WARNING: Swarm imminent! Vibration abnormal detected");
-            } else if (!isDropping) {
-                g_swarmDetection.state = SWARM_STATE_NORMAL;
-                g_swarmDetection.dropStartTime = 0;
-                g_swarmDetection.dropDuration = 0;
-                g_swarmDetection.alertLevel = 0;
-            }
-            break;
-            
-        case SWARM_STATE_SWARM_IMMINENT:
-            if (!isDropping && !vibrationAbnormal) {
-                g_swarmDetection.state = SWARM_STATE_NORMAL;
-                g_swarmDetection.dropStartTime = 0;
-                g_swarmDetection.dropDuration = 0;
-                g_swarmDetection.alertLevel = 0;
-                DEBUG_PRINTLN("Swarm risk passed, returning to normal");
-            }
-            break;
+                break;
+                
+            case SWARM_STATE_PRE_SWARM:
+                if (vibrationAbnormal) {
+                    g_swarmDetection.state = SWARM_STATE_SWARM_IMMINENT;
+                    g_swarmDetection.alertLevel = 2;
+                    DEBUG_PRINTLN("WARNING: Swarm imminent! Vibration abnormal detected");
+                }
+                break;
+                
+            case SWARM_STATE_SWARM_IMMINENT:
+                break;
+        }
+    } else if (!isContinuousDrop && g_swarmDetection.energyDropPercent < SWARM_ENERGY_DROP_THRESHOLD) {
+        if (g_swarmDetection.state != SWARM_STATE_NORMAL && g_swarmDetection.state != SWARM_STATE_SWARM_IMMINENT) {
+            g_swarmDetection.state = SWARM_STATE_NORMAL;
+            g_swarmDetection.dropStartTime = 0;
+            g_swarmDetection.dropDuration = 0;
+            g_swarmDetection.alertLevel = 0;
+        }
     }
     
     return (g_swarmDetection.state >= SWARM_STATE_PRE_SWARM);
@@ -595,21 +618,45 @@ const char* SwarmDetection_GetStateString(void) {
     }
 }
 
-// ==================== 能量历史管理 ====================
+// ==================== 能量历史管理 (队尾存储30个5秒片段) ====================
 
-void MicEnergyHistory_Add(float energy) {
-    g_micEnergyHistory[g_micEnergyHistoryIndex].energy = energy;
-    g_micEnergyHistory[g_micEnergyHistoryIndex].timestamp = millis();
-    g_micEnergyHistoryIndex = (g_micEnergyHistoryIndex + 1) % MIC_ENERGY_HISTORY_SIZE;
+void AudioEnergyHistory_Init(void) {
+    memset(g_audioEnergyHistory, 0, sizeof(g_audioEnergyHistory));
+    g_audioEnergyHistoryIndex = 0;
+    g_audioEnergyHistoryCount = 0;
+    
+    DEBUG_PRINTLN("Audio energy history initialized (queue-tail storage)");
 }
 
-float MicEnergyHistory_GetAverage(void) {
+void AudioEnergyHistory_Add(float energy) {
+    g_audioEnergyHistory[g_audioEnergyHistoryIndex].energy = energy;
+    g_audioEnergyHistory[g_audioEnergyHistoryIndex].timestamp = millis();
+    g_audioEnergyHistory[g_audioEnergyHistoryIndex].segmentIndex = g_audioEnergyHistoryIndex;
+    g_audioEnergyHistory[g_audioEnergyHistoryIndex].isProcessed = false;
+    
+    g_audioEnergyHistoryIndex = (g_audioEnergyHistoryIndex + 1) % AUDIO_ENERGY_HISTORY_SIZE;
+    
+    if (g_audioEnergyHistoryCount < AUDIO_ENERGY_HISTORY_SIZE) {
+        g_audioEnergyHistoryCount++;
+    }
+}
+
+float AudioEnergyHistory_GetAverage(uint8_t windowSize) {
+    if (g_audioEnergyHistoryCount == 0) return 0.0f;
+    
+    if (windowSize > g_audioEnergyHistoryCount) {
+        windowSize = g_audioEnergyHistoryCount;
+    }
+    
     float sum = 0.0f;
     uint8_t count = 0;
     
-    for (uint8_t i = 0; i < MIC_ENERGY_HISTORY_SIZE; i++) {
-        if (g_micEnergyHistory[i].timestamp > 0) {
-            sum += g_micEnergyHistory[i].energy;
+    for (uint8_t i = 0; i < windowSize; i++) {
+        int16_t actualIndex = (g_audioEnergyHistoryIndex - 1 - i + AUDIO_ENERGY_HISTORY_SIZE) 
+                                % AUDIO_ENERGY_HISTORY_SIZE;
+        
+        if (g_audioEnergyHistory[actualIndex].timestamp > 0) {
+            sum += g_audioEnergyHistory[actualIndex].energy;
             count++;
         }
     }
@@ -618,25 +665,158 @@ float MicEnergyHistory_GetAverage(void) {
     return sum / (float)count;
 }
 
-float MicEnergyHistory_GetBaseline(void) {
-    float baseline = MicEnergyHistory_GetAverage();
-    
-    if (baseline == 0 && g_swarmDetection.baselineEnergy > 0) {
-        return g_swarmDetection.baselineEnergy;
+float AudioEnergyHistory_GetBaseline(void) {
+    if (g_audioEnergyHistoryCount < 5) {
+        if (g_swarmDetection.baselineEnergy > 0) {
+            return g_swarmDetection.baselineEnergy;
+        }
+        return 0.0f;
     }
     
-    return baseline;
+    return AudioEnergyHistory_GetAverage(10);
 }
 
-bool MicEnergyHistory_HasSignificantDrop(float threshold) {
-    float baseline = MicEnergyHistory_GetBaseline();
-    if (baseline == 0) return false;
+bool AudioEnergyHistory_GetSegment(uint8_t index, AudioEnergySegment_t* segment) {
+    if (segment == NULL) return false;
+    if (index >= g_audioEnergyHistoryCount) return false;
     
-    float current = g_swarmDetection.currentEnergy;
-    if (current == 0) return false;
+    int16_t actualIndex = (g_audioEnergyHistoryIndex - 1 - index + AUDIO_ENERGY_HISTORY_SIZE) 
+                            % AUDIO_ENERGY_HISTORY_SIZE;
     
-    float dropPercent = (baseline - current) / baseline;
-    return (dropPercent >= threshold);
+    memcpy(segment, &g_audioEnergyHistory[actualIndex], sizeof(AudioEnergySegment_t));
+    return true;
+}
+
+uint8_t AudioEnergyHistory_GetCount(void) {
+    return g_audioEnergyHistoryCount;
+}
+
+// ==================== 扩展音频历史与连续下降检测 ====================
+
+void ExtendedAudioHistory_Init(void) {
+    memset(g_extendedAudioHistory, 0, sizeof(g_extendedAudioHistory));
+    g_extendedAudioIndex = 0;
+    g_extendedAudioCount = 0;
+    
+    DEBUG_PRINTLN("Extended audio history initialized for continuous drop detection");
+}
+
+void ExtendedAudioHistory_Add(float energy) {
+    float baseline = AudioEnergyHistory_GetBaseline();
+    
+    g_extendedAudioHistory[g_extendedAudioIndex].energy = energy;
+    g_extendedAudioHistory[g_extendedAudioIndex].timestamp = millis();
+    
+    if (baseline > 0) {
+        float dropPercent = (baseline - energy) / baseline;
+        g_extendedAudioHistory[g_extendedAudioIndex].isDrop = (dropPercent >= SWARM_ENERGY_DROP_THRESHOLD);
+    } else {
+        g_extendedAudioHistory[g_extendedAudioIndex].isDrop = false;
+    }
+    
+    g_extendedAudioIndex = (g_extendedAudioIndex + 1) % EXTENDED_AUDIO_HISTORY_SIZE;
+    
+    if (g_extendedAudioCount < EXTENDED_AUDIO_HISTORY_SIZE) {
+        g_extendedAudioCount++;
+    }
+    
+    DEBUG_PRINTF("Extended history added: energy=%.4f, isDrop=%s, index=%d\n",
+                 energy,
+                 g_extendedAudioHistory[(g_extendedAudioIndex - 1 + EXTENDED_AUDIO_HISTORY_SIZE) % EXTENDED_AUDIO_HISTORY_SIZE].isDrop ? "YES" : "NO",
+                 g_extendedAudioIndex);
+}
+
+bool ExtendedAudioHistory_CheckContinuousDrop(uint16_t minConsecutive, float dropThreshold) {
+    if (g_extendedAudioCount < minConsecutive) {
+        return false;
+    }
+    
+    uint16_t currentStreak = 0;
+    float baseline = AudioEnergyHistory_GetBaseline();
+    
+    if (baseline == 0) {
+        return false;
+    }
+    
+    for (int16_t i = 0; i < g_extendedAudioCount; i++) {
+        int16_t actualIndex = (g_extendedAudioIndex - 1 - i + EXTENDED_AUDIO_HISTORY_SIZE) 
+                                % EXTENDED_AUDIO_HISTORY_SIZE;
+        
+        float energy = g_extendedAudioHistory[actualIndex].energy;
+        float dropPercent = (baseline - energy) / baseline;
+        
+        if (dropPercent >= dropThreshold) {
+            currentStreak++;
+            if (currentStreak >= minConsecutive) {
+                return true;
+            }
+        } else {
+            currentStreak = 0;
+        }
+    }
+    
+    return false;
+}
+
+uint16_t ExtendedAudioHistory_GetMaxConsecutiveDrop(float dropThreshold) {
+    if (g_extendedAudioCount == 0) {
+        return 0;
+    }
+    
+    uint16_t maxStreak = 0;
+    uint16_t currentStreak = 0;
+    float baseline = AudioEnergyHistory_GetBaseline();
+    
+    if (baseline == 0) {
+        return 0;
+    }
+    
+    for (int16_t i = 0; i < g_extendedAudioCount; i++) {
+        int16_t actualIndex = (g_extendedAudioIndex - 1 - i + EXTENDED_AUDIO_HISTORY_SIZE) 
+                                % EXTENDED_AUDIO_HISTORY_SIZE;
+        
+        float energy = g_extendedAudioHistory[actualIndex].energy;
+        float dropPercent = (baseline - energy) / baseline;
+        
+        if (dropPercent >= dropThreshold) {
+            currentStreak++;
+            if (currentStreak > maxStreak) {
+                maxStreak = currentStreak;
+            }
+        } else {
+            currentStreak = 0;
+        }
+    }
+    
+    return maxStreak;
+}
+
+uint32_t ExtendedAudioHistory_GetTotalDropDuration(void) {
+    uint16_t maxStreak = ExtendedAudioHistory_GetMaxConsecutiveDrop(SWARM_ENERGY_DROP_THRESHOLD);
+    
+    return maxStreak * AUDIO_SEGMENT_DURATION_MS;
+}
+
+float ExtendedAudioHistory_GetDropPercent(void) {
+    if (g_extendedAudioCount == 0) {
+        return 0.0f;
+    }
+    
+    float baseline = AudioEnergyHistory_GetBaseline();
+    if (baseline == 0) {
+        return 0.0f;
+    }
+    
+    int16_t latestIndex = (g_extendedAudioIndex - 1 + EXTENDED_AUDIO_HISTORY_SIZE) 
+                            % EXTENDED_AUDIO_HISTORY_SIZE;
+    
+    float currentEnergy = g_extendedAudioHistory[latestIndex].energy;
+    float dropPercent = (baseline - currentEnergy) / baseline;
+    
+    if (dropPercent < 0) dropPercent = 0;
+    if (dropPercent > 1) dropPercent = 1;
+    
+    return dropPercent;
 }
 
 // ==================== 结果获取 ====================

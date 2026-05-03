@@ -56,9 +56,21 @@ typedef struct {
 typedef struct {
     float energy;
     uint32_t timestamp;
-} MIC_EnergyHistory_t;
+    uint8_t segmentIndex;
+    bool isProcessed;
+} AudioEnergySegment_t;
 
-#define MIC_ENERGY_HISTORY_SIZE   30
+#define AUDIO_ENERGY_HISTORY_SIZE   AUDIO_HISTORY_SEGMENTS
+
+// ==================== 扩展音频能量历史记录 (用于连续下降检测) ====================
+
+#define EXTENDED_AUDIO_HISTORY_SIZE  128  // 扩展历史，足够10分钟检测
+
+typedef struct {
+    float energy;
+    uint32_t timestamp;
+    bool isDrop;
+} ExtendedAudioHistory_t;
 
 // ==================== 分蜂热检测状态 ====================
 
@@ -89,8 +101,13 @@ typedef struct {
 extern MIC_FFT_Buffer_t g_micFFTBuffer;
 extern MIC_FFT_Result_t g_micFFTResult;
 extern SwarmDetection_t g_swarmDetection;
-extern MIC_EnergyHistory_t g_micEnergyHistory[MIC_ENERGY_HISTORY_SIZE];
-extern uint8_t g_micEnergyHistoryIndex;
+extern AudioEnergySegment_t g_audioEnergyHistory[AUDIO_ENERGY_HISTORY_SIZE];
+extern uint8_t g_audioEnergyHistoryIndex;
+extern uint8_t g_audioEnergyHistoryCount;
+
+extern ExtendedAudioHistory_t g_extendedAudioHistory[EXTENDED_AUDIO_HISTORY_SIZE];
+extern uint8_t g_extendedAudioIndex;
+extern uint8_t g_extendedAudioCount;
 
 // ==================== 麦克风初始化 ====================
 
@@ -139,10 +156,21 @@ const char* SwarmDetection_GetStateString(void);
 
 // ==================== 能量历史管理 ====================
 
-void MicEnergyHistory_Add(float energy);
-float MicEnergyHistory_GetAverage(void);
-float MicEnergyHistory_GetBaseline(void);
-bool MicEnergyHistory_HasSignificantDrop(float threshold);
+void AudioEnergyHistory_Init(void);
+void AudioEnergyHistory_Add(float energy);
+float AudioEnergyHistory_GetAverage(uint8_t windowSize);
+float AudioEnergyHistory_GetBaseline(void);
+bool AudioEnergyHistory_GetSegment(uint8_t index, AudioEnergySegment_t* segment);
+uint8_t AudioEnergyHistory_GetCount(void);
+
+// ==================== 扩展音频历史与连续下降检测 ====================
+
+void ExtendedAudioHistory_Init(void);
+void ExtendedAudioHistory_Add(float energy);
+bool ExtendedAudioHistory_CheckContinuousDrop(uint16_t minConsecutive, float dropThreshold);
+uint16_t ExtendedAudioHistory_GetMaxConsecutiveDrop(float dropThreshold);
+uint32_t ExtendedAudioHistory_GetTotalDropDuration(void);
+float ExtendedAudioHistory_GetDropPercent(void);
 
 // ==================== 结果获取 ====================
 

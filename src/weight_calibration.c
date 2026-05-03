@@ -66,7 +66,7 @@ void WeightHistory_Clear(void) {
     WeightHistory_Init();
 }
 
-// ==================== 曲率计算 ====================
+// ==================== 曲率计算 (二阶差分方法) ====================
 
 float Weight_CalculateMovingAverage(uint8_t windowSize) {
     if (g_weightHistoryCount < windowSize) return 0.0f;
@@ -141,8 +141,7 @@ float Curvature_CalculateSecondDerivative(uint8_t windowSize) {
     
     float d1_1 = Curvature_CalculateFirstDerivative(windowSize);
     
-    WeightSample_t temp;
-    float originalCount = g_weightHistoryCount;
+    uint8_t originalCount = g_weightHistoryCount;
     g_weightHistoryCount -= windowSize;
     
     float d1_2 = Curvature_CalculateFirstDerivative(windowSize);
@@ -159,30 +158,38 @@ float Curvature_CalculateSecondDerivative(uint8_t windowSize) {
     return (d1_1 - d1_2) / (float)timeDiff * 1000.0f;
 }
 
-float Curvature_CalculateCurvature(uint8_t index) {
+// ==================== 二阶差分计算曲率 ====================
+// 二阶差分: Δ²w[i] = w[i] - 2*w[i-1] + w[i-2]
+// 曲率 = 二阶差分 / (1 + (一阶差分)^2)^(3/2)
+
+float Curvature_CalculateCurvatureFromSecondDifference(uint8_t index) {
     if (index + 2 >= g_weightHistoryCount) return 0.0f;
     
-    WeightSample_t p0, p1, p2;
-    if (!WeightHistory_GetSample(index + 2, &p0)) return 0.0f;
-    if (!WeightHistory_GetSample(index + 1, &p1)) return 0.0f;
-    if (!WeightHistory_GetSample(index, &p2)) return 0.0f;
+    WeightSample_t w0, w1, w2;
+    if (!WeightHistory_GetSample(index + 2, &w0)) return 0.0f;
+    if (!WeightHistory_GetSample(index + 1, &w1)) return 0.0f;
+    if (!WeightHistory_GetSample(index, &w2)) return 0.0f;
     
-    float dx1 = (float)(p1.timestamp - p0.timestamp) / 1000.0f;
-    float dy1 = p1.weight - p0.weight;
+    float firstDifference = w1.weight - w0.weight;
+    float secondDifference = w2.weight - 2.0f * w1.weight + w0.weight;
     
-    float dx2 = (float)(p2.timestamp - p1.timestamp) / 1000.0f;
-    float dy2 = p2.weight - p1.weight;
+    float denominator = pow(1.0f + firstDifference * firstDifference, 1.5f);
     
-    float m1 = (dx1 != 0) ? dy1 / dx1 : 0.0f;
-    float m2 = (dx2 != 0) ? dy2 / dx2 : 0.0f;
+    if (fabs(denominator) < 0.000001f) {
+        return (secondDifference >= 0) ? 1.0e6f : -1.0e6f;
+    }
     
-    float d2y = (dx1 + dx2 != 0) ? 2.0f * (m2 - m1) / (dx1 + dx2) : 0.0f;
-    float d1y = (m1 + m2) / 2.0f;
+    float curvature = secondDifference / denominator;
     
-    float denominator = pow(1.0f + d1y * d1y, 1.5f);
-    if (denominator == 0) return 0.0f;
+    DEBUG_PRINTF("Curvature from second difference: w0=%.3f, w1=%.3f, w2=%.3f, 1st=%.6f, 2nd=%.6f, k=%.6f\n",
+                 w0.weight, w1.weight, w2.weight,
+                 firstDifference, secondDifference, curvature);
     
-    return d2y / denominator;
+    return curvature;
+}
+
+float Curvature_CalculateCurvature(uint8_t index) {
+    return Curvature_CalculateCurvatureFromSecondDifference(index);
 }
 
 bool Curvature_CalculateAll(void) {

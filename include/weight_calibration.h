@@ -121,6 +121,7 @@ bool Curvature_CalculateAll(void);
 float Curvature_CalculateFirstDerivative(uint8_t windowSize);
 float Curvature_CalculateSecondDerivative(uint8_t windowSize);
 float Curvature_CalculateCurvature(uint8_t index);
+float Curvature_CalculateCurvatureFromSecondDifference(uint8_t index);
 bool Curvature_FindInflectionPoint(InflectionPoint_t* inflection);
 bool Curvature_IsSignificantDrift(const InflectionPoint_t* inflection);
 

@@ -1173,20 +1173,20 @@ bool SwarmWarning_Update(const SensorData_t *sensorData, SwarmWarning_t *warning
         WeightHistory_Add(sensorData->weight, sensorData->temperature);
     }
     
+    g_swarmWarning.vibrationAbnormal = (sensorData->vibrationFrequency > 250.0f) ||
+                                        (sensorData->vibrationCount > 200);
+    
     if (MicSensor_IsBufferFull()) {
         MicSensor_StopSampling();
         MicFFT_ComputeFFT();
         
         float swarmBandEnergy = MicFFT_GetSwarmBandEnergy();
-        g_swarmWarning.audioEnergyDrop = SwarmDetection_GetEnergyDropPercent();
         
-        SwarmDetection_Update(swarmBandEnergy, false);
+        SwarmDetection_Update(swarmBandEnergy, g_swarmWarning.vibrationAbnormal);
         
+        g_swarmWarning.audioEnergyDrop = ExtendedAudioHistory_GetDropPercent();
         g_swarmWarning.audioDropDuration = (float)SwarmDetection_GetDropDuration() / 60000.0f;
     }
-    
-    g_swarmWarning.vibrationAbnormal = (sensorData->vibrationFrequency > 250.0f) ||
-                                        (sensorData->vibrationCount > 200);
     
     if (WeightHistory_GetCount() >= 3) {
         g_swarmWarning.weightTrend = Curvature_CalculateFirstDerivative(3);
@@ -1201,18 +1201,54 @@ bool SwarmWarning_Update(const SensorData_t *sensorData, SwarmWarning_t *warning
     
     g_swarmWarning.totalRiskScore = SwarmWarning_CalculateRiskScore(sensorData);
     
-    if (g_swarmWarning.totalRiskScore >= 0.85f) {
-        g_swarmWarning.level = SWARM_WARN_IMMINENT;
-        g_swarmWarning.minutesToSwarm = 30;
-    } else if (g_swarmWarning.totalRiskScore >= 0.70f) {
-        g_swarmWarning.level = SWARM_WARN_ATTENTION;
-        g_swarmWarning.minutesToSwarm = 60;
-    } else if (g_swarmWarning.totalRiskScore >= 0.40f) {
+    float audioDropDurationSec = (float)SwarmDetection_GetDropDuration() / 1000.0f;
+    bool audioDropSustained = (audioDropDurationSec >= 600.0f);
+    bool vibrationAbnormal = g_swarmWarning.vibrationAbnormal;
+    
+    DEBUG_PRINTF("Fusion check: audioDrop=%.1fs (needs 600s), vibrationAbnormal=%s, minsToSwarm=%d\n",
+                 audioDropDurationSec,
+                 vibrationAbnormal ? "YES" : "NO",
+                 g_swarmWarning.minutesToSwarm);
+    
+    if (audioDropSustained && vibrationAbnormal) {
+        if (g_swarmWarning.minutesToSwarm <= 60) {
+            g_swarmWarning.level = SWARM_WARN_IMMINENT;
+            g_swarmWarning.minutesToSwarm = 15;
+            
+            snprintf(g_swarmWarning.warningMessage, sizeof(g_swarmWarning.warningMessage),
+                     "SWARM IMMINENT! Audio dropped %.0f%% for %.1f min, vibration abnormal. Only %d min remaining!",
+                     g_swarmWarning.audioEnergyDrop * 100,
+                     g_swarmWarning.audioDropDuration,
+                     g_swarmWarning.minutesToSwarm);
+            
+            DEBUG_PRINTLN("ALERT: Fusion warning triggered! Audio drop + vibration abnormal + time <= 1hr");
+        } else {
+            g_swarmWarning.level = SWARM_WARN_ATTENTION;
+            g_swarmWarning.minutesToSwarm = 60;
+            
+            snprintf(g_swarmWarning.warningMessage, sizeof(g_swarmWarning.warningMessage),
+                     "High swarm risk detected. Audio dropping, watch closely.");
+        }
+    } else if (audioDropSustained) {
         g_swarmWarning.level = SWARM_WARN_MONITORING;
         g_swarmWarning.minutesToSwarm = 120;
+        
+        snprintf(g_swarmWarning.warningMessage, sizeof(g_swarmWarning.warningMessage),
+                 "Audio energy dropping for %.1f min. Monitor vibration levels.",
+                 g_swarmWarning.audioDropDuration);
+    } else if (vibrationAbnormal) {
+        g_swarmWarning.level = SWARM_WARN_MONITORING;
+        g_swarmWarning.minutesToSwarm = 99;
+        
+        snprintf(g_swarmWarning.warningMessage, sizeof(g_swarmWarning.warningMessage),
+                 "Vibration abnormal detected. Check for swarm activity.");
     } else {
         g_swarmWarning.level = SWARM_WARN_NONE;
         g_swarmWarning.minutesToSwarm = 99;
+        
+        snprintf(g_swarmWarning.warningMessage, sizeof(g_swarmWarning.warningMessage),
+                 "Normal hive activity. Risk: %.0f%%",
+                 g_swarmWarning.totalRiskScore * 100);
     }
     
     if (SwarmDetection_IsSwarmImminent()) {
@@ -1220,34 +1256,19 @@ bool SwarmWarning_Update(const SensorData_t *sensorData, SwarmWarning_t *warning
         g_swarmWarning.minutesToSwarm = 15;
         
         snprintf(g_swarmWarning.warningMessage, sizeof(g_swarmWarning.warningMessage),
-                 "SWARM IMMINENT! Audio energy dropped %.0f%% for %.1f min. Check hive immediately!",
-                 g_swarmWarning.audioEnergyDrop * 100,
-                 g_swarmWarning.audioDropDuration);
-    } else if (g_swarmWarning.level == SWARM_WARN_IMMINENT) {
-        snprintf(g_swarmWarning.warningMessage, sizeof(g_swarmWarning.warningMessage),
-                 "High swarm risk (%.0f%%). Prepare for swarm in ~%d min.",
-                 g_swarmWarning.totalRiskScore * 100,
-                 g_swarmWarning.minutesToSwarm);
-    } else if (g_swarmWarning.level == SWARM_WARN_ATTENTION) {
-        snprintf(g_swarmWarning.warningMessage, sizeof(g_swarmWarning.warningMessage),
-                 "Elevated swarm activity detected. Monitor closely.");
-    } else if (g_swarmWarning.level == SWARM_WARN_MONITORING) {
-        snprintf(g_swarmWarning.warningMessage, sizeof(g_swarmWarning.warningMessage),
-                 "Slight abnormal activity. Keep monitoring.");
-    } else {
-        snprintf(g_swarmWarning.warningMessage, sizeof(g_swarmWarning.warningMessage),
-                 "Normal hive activity. Risk: %.0f%%",
-                 g_swarmWarning.totalRiskScore * 100);
+                 "SWARM IMMINENT! Internal detection triggered. Check hive NOW!");
     }
     
     if (warning != NULL) {
         memcpy(warning, &g_swarmWarning, sizeof(SwarmWarning_t));
     }
     
-    DEBUG_PRINTF("Swarm warning update: level=%s, risk=%.2f, msg=%s\n",
+    DEBUG_PRINTF("Swarm warning update: level=%s, risk=%.2f, audioDrop=%.1fs, vibAbnormal=%s, mins=%d\n",
                  SwarmWarning_GetLevelString(g_swarmWarning.level),
                  g_swarmWarning.totalRiskScore,
-                 g_swarmWarning.warningMessage);
+                 audioDropDurationSec,
+                 vibrationAbnormal ? "YES" : "NO",
+                 g_swarmWarning.minutesToSwarm);
     
     return (g_swarmWarning.level >= SWARM_WARN_ATTENTION);
 }

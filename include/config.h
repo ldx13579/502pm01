@@ -53,6 +53,11 @@
 #define SWARM_ENERGY_DROP_THRESHOLD 0.20f  // 能量突降阈值 (20%)
 #define SWARM_DROP_DURATION_MIN  600000  // 持续时间阈值 (10分钟 = 600000ms)
 
+// 音频能量历史缓冲区配置
+#define AUDIO_SEGMENT_DURATION_MS  5000    // 每个音频片段5秒
+#define AUDIO_HISTORY_SEGMENTS    30      // 队尾存储最后30个5秒片段
+#define AUDIO_MIN_DROP_CONSECUTIVE 120   // 连续下降片段数 (120 × 5秒 = 10分钟)
+
 // 重量校准参数
 #define WEIGHT_CURVATURE_WINDOW  10      // 曲率计算窗口大小
 #define WEIGHT_CURVATURE_THRESHOLD 0.001f // 曲率拐点检测阈值
